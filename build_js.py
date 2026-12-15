@@ -249,6 +249,11 @@ rememberConsumedSynthesisBatch = function (batch) {
     return liteOrigRememberConsumed(batch);
 };
 
+var g_liteScanJitterMs = 0;
+function liteScanJitter() {
+    return Math.floor(Math.random() * (g_liteScanJitterMs + 1));
+}
+
 var liteOrigCyclePass = runAutomationCyclePass;
 runAutomationCyclePass = function () {
     var next = liteOrigCyclePass();
@@ -348,6 +353,7 @@ var liteOrigStartLoop = startLoop;
 startLoop = function (configJson) {
     var cfg = {};
     try { cfg = JSON.parse(configJson || '{}') || {}; } catch (e) {}
+    g_liteScanJitterMs = cfg.scanJitterMs || 0;
     g_liteMapRule = {
         enabled: cfg.mapByPollution === true && (parseInt(cfg.normalStageKey, 10) || 0) > 0,
         enter: Math.max(0, Number(cfg.mapPollutionEnter) || 300),
@@ -1697,6 +1703,12 @@ def patch(src):
         "                        liteProcessServerPopupOk(item);\n"
         "                    } else if (item.action === 'autoPlagueStageSwitch') {\n"
         "                        processAutoPlagueStageSwitch(item);")
+    # 只延后常规扫描。地图限流之后再抽取，保留忙时轮询、快速唤醒和连续开箱的节奏。
+    rep('    g_cycleNextDueAt = Date.now() + scheduledDelay;',
+        '    if (delayOverrideMs === g_intervalMs && scheduledDelay > 2000) scheduledDelay += liteScanJitter();\n'
+        '    g_cycleNextDueAt = Date.now() + scheduledDelay;')
+    rep('g_boxSweepActive ? 2000 : g_boxScanIntervalMs',
+        'g_boxSweepActive ? 2000 : g_boxScanIntervalMs + liteScanJitter()')
     return GATE_JS + '\n' + src + '\n' + FOOTER_JS
 
 

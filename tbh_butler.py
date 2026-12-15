@@ -94,6 +94,7 @@ DEFAULTS = {
     'autoPlagueCheckIntervalMinutes': 7,
     'mapSwitchMinimumIntervalSeconds': 10,
     'scanIntervalSeconds': 15,
+    'scanJitterSeconds': 3,
     'autoStart': False,
     # 自动交易船：把物品放进游戏的交易船，冷却结束后进 Steam 库存
     'autoTradeShip': False,
@@ -207,6 +208,7 @@ def runtime_config(cfg, trade_state=None):
     out['mode'] = 'synthesis'
     out['threshold'] = 9
     out['intervalMs'] = max(5, int(cfg.get('scanIntervalSeconds', 15))) * 1000
+    out['scanJitterMs'] = max(0, min(10, int(cfg.get('scanJitterSeconds', 3)))) * 1000
     out['autoDepositCooldownMs'] = max(1, int(cfg.get('autoDepositIntervalMinutes', 10))) * 60000
     out['corrosionMinimumIntervalMs'] = max(1, int(cfg.get('corrosionMinimumIntervalMinutes', 5))) * 60000
     out['boxScanIntervalMs'] = max(15, int(cfg.get('boxScanIntervalSeconds', 15))) * 1000
@@ -1188,6 +1190,9 @@ class App(tk.Tk):
         ttk.Button(top, text='停止', command=self.on_stop).pack(side='left', padx=6)
         ttk.Button(top, text='保存并应用设置', command=self.on_apply).pack(side='left')
         self.check(top, 'autoStart', '打开就自动开始').pack(side='left', padx=12)
+        ttk.Label(top, text='扫描额外随机等待 0～').pack(side='left')
+        self.spin(top, 'scanJitterSeconds', 0, 10, 3).pack(side='left')
+        ttk.Label(top, text='秒').pack(side='left')
         self.state_label = ttk.Label(top, text='未开始')
         self.state_label.pack(side='right')
 

@@ -59,6 +59,8 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 
 设置、日志、掉落记录都保存在程序旁边。exe 没有数字签名，Windows 可能提示“未知发布者”；发布页写了 SHA-256，可以核对文件有没有被改过。只从本仓库下载。
 
+顶部的「扫描额外随机等待」默认是 0～3 秒。每次安排常规扫描和空闲开箱检查时，各自随机多等一段时间。上限可设为 0～10 秒，设为 0 并点「保存并应用设置」即可关闭。连续开箱、忙时轮询和快速重试沿用原有间隔。
+
 想沿用原版助手的设置，把它的 `auto_synthesis_config.json` 放到小管家旁边再打开。
 
 程序会访问 `tbhindex.com`（市场价）和 `open.er-api.com`（汇率），不发送账号信息。日志和 `tbh_butler_tradeship.json` 里可能有 Steam ID 和物品编号，提 issue 前请先打码。
@@ -80,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -SourceExe "D:\TBHHelper-v1
 ```powershell
 .venv\Scripts\python -m pip install pytest
 .venv\Scripts\python -m pytest test_restart.py
-node --test test_cube_pace.js test_cube_yield.js test_fill_materials.js test_stash_pages.js test_trade_protect.js
+node --test test_*.js
 ```
 
 `tbh_butler.js` 是生成的，不要直接改；补丁写在 `build_js.py` 里。
