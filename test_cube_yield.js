@@ -1,8 +1,8 @@
 // 运行：node --test test_cube_yield.js
-// 取 tbh_lite.js 里“魔方窗口开着时脚本让开”那一段真代码，外面的游戏接口用假的。
+// 取 tbh_butler.js 里“魔方窗口开着时脚本让开”那一段真代码，外面的游戏接口用假的。
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
-const src = fs.readFileSync(path.join(__dirname, 'tbh_lite.js'), 'utf8');
-const start = src.indexOf('// ==== TBH Lite: 魔方窗口开着时脚本让开 ====');
+const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
+const start = src.indexOf('// ==== TBH Butler: 魔方窗口开着时脚本让开 ====');
 assert.ok(start > 0);
 const section = src.slice(start);
 function realFunction(name) {

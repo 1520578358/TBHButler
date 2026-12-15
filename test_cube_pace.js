@@ -1,9 +1,9 @@
 // 运行：node --test test_cube_pace.js
-// 取 tbh_lite.js 的真代码（合成主流程、挑组、魔方节奏），游戏接口用假的。
+// 取 tbh_butler.js 的真代码（合成主流程、挑组、魔方节奏），游戏接口用假的。
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
-const src = fs.readFileSync(path.join(__dirname, 'tbh_lite.js'), 'utf8').replace(/\r\n/g, '\n');
+const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8').replace(/\r\n/g, '\n');
 const fn = n => { const i = src.indexOf('\nfunction ' + n + '('); assert.ok(i > 0, n); return src.slice(i, src.indexOf('\n}\n', i) + 3); };
-const a = src.indexOf('// ==== TBH Lite: 魔方少动手 ===='), section = src.slice(a, src.indexOf('// ==== TBH Lite: 魔方窗口开着时脚本让开 ===='));
+const a = src.indexOf('// ==== TBH Butler: 魔方少动手 ===='), section = src.slice(a, src.indexOf('// ==== TBH Butler: 魔方窗口开着时脚本让开 ===='));
 assert.ok(a > 0);
 const MIN = 60000;
 

@@ -1,9 +1,14 @@
-# TBH助手精简版（TBHHelper-Lite）
+<img src="icon.png" width="96" alt="TBH小管家图标">
+
+# TBH小管家（TBHButler）
 
 TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存仓、腐蚀、开箱、切地图。
 
+**[下载最新版 exe](https://github.com/xiao03335566/TBHButler/releases/latest)**（Windows 10/11 64 位，免安装）
+
 > **基于 [buguniaoOVO/TBHHelper](https://github.com/buguniaoOVO/TBHHelper)（TBH助手，by 阿丸AWan）v1.4.3 二次开发。**
-> 游戏内脚本的主体来自原项目，本仓库只放我自己写的界面、补丁和测试，不包含原版程序。来源和许可见 [NOTICE.md](NOTICE.md)。
+> 游戏内脚本的主体来自原项目；界面、防卡补丁、保护规则和测试是我写的。已征得原作者同意，在这里提供打包好的 exe。
+> 这是独立维护的版本，不是原作者的官方版本，用这个版本遇到的问题请在本仓库提 issue，别去找原作者。来源和许可见 [NOTICE.md](NOTICE.md)。
 
 ## ⚠️ 使用风险，先看这里
 
@@ -39,38 +44,38 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 ### 和原版的区别
 
 - 去掉了打 Boss、南瓜灯峡谷、掉落预览、多开管理、内存清理；原脚本里的秒杀、无敌等开关启动时强制关闭。
-- 解决原版越跑越卡的问题：原版每一帧都要进一次脚本，精简版只在真的有任务时才进。
+- 解决原版越跑越卡的问题：原版每一帧都要进一次脚本，小管家只在真的有任务时才进。
 - 合成、存仓、腐蚀不再互相抢物品；降低了操作魔方的频率。
 - 只连本机的 `TaskBarHero.exe`，不支持 Sandboxie 多开。
 
 每项功能的细节、实测数据和改动原因见 [说明.md](说明.md)。
 
-## 安装
+## 下载和使用
 
-这里不提供现成的 exe，因为打包结果里含有原版代码，需要你自己构建一次。
+1. 到 [Releases](https://github.com/xiao03335566/TBHButler/releases/latest) 下载 `TBHButler.exe`，放进一个可写的文件夹（别放 `Program Files`）。
+2. 从 Steam 打开游戏并登录角色。
+3. 关掉原版 `TBH助手.exe`，两个同时开会抢着操作。
+4. 打开小管家，检查设置后点“开始”；想停就点“停止”。
 
-准备：Windows 10/11 64 位、[Python 3.11 以上](https://www.python.org/downloads/)、原项目的 [TBHHelper v1.4.3](https://github.com/buguniaoOVO/TBHHelper/releases/tag/v1.4.3)（下载后解压）。
+设置、日志、掉落记录都保存在程序旁边。exe 没有数字签名，Windows 可能提示“未知发布者”；发布页写了 SHA-256，可以核对文件有没有被改过。只从本仓库下载。
+
+想沿用原版助手的设置，把它的 `auto_synthesis_config.json` 放到小管家旁边再打开。
+
+程序会访问 `tbhindex.com`（市场价）和 `open.er-api.com`（汇率），不发送账号信息。日志和 `tbh_butler_tradeship.json` 里可能有 Steam ID 和物品编号，提 issue 前请先打码。
+
+## 自己构建
+
+需要 [Python 3.11 以上](https://www.python.org/downloads/)和原项目的 [TBHHelper v1.4.3](https://github.com/buguniaoOVO/TBHHelper/releases/tag/v1.4.3)（下载后解压），游戏内脚本会从原版 exe 里提取再打补丁。
 
 ```powershell
-git clone https://github.com/xiao03335566/TBHHelper-Lite.git
-cd TBHHelper-Lite
+git clone https://github.com/xiao03335566/TBHButler.git
+cd TBHButler
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -SourceExe "D:\TBHHelper-v1.4.3\TBH助手.exe"
 ```
 
-把 `-SourceExe` 换成你解压出来的路径。完成后程序在 `dist\TBH助手精简版.exe`。
+把 `-SourceExe` 换成你解压出来的路径。完成后程序在 `dist\TBH小管家.exe`。
 
-## 使用
-
-1. 从 Steam 打开游戏并登录角色。
-2. 关掉原版 `TBH助手.exe`，两个同时开会抢着操作。
-3. 把 `TBH助手精简版.exe` 放进一个可写的文件夹再打开，检查设置后点“开始”。
-4. 想停就点“停止”。设置、日志、掉落记录都保存在程序旁边。
-
-程序会访问 `tbhindex.com`（市场价）和 `open.er-api.com`（汇率），不发送账号信息。日志和 `tbh_lite_tradeship.json` 里可能有 Steam ID 和物品编号，提 issue 前请先打码。
-
-## 开发
-
-先运行一次 `build.ps1` 生成 `tbh_lite.js`，再跑测试（都不碰真的游戏和 Steam）：
+构建时会生成 `tbh_butler.js`，之后可以跑测试（都不碰真的游戏和 Steam）：
 
 ```powershell
 .venv\Scripts\python -m pip install pytest
@@ -78,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -SourceExe "D:\TBHHelper-v1
 node --test test_cube_pace.js test_cube_yield.js test_fill_materials.js test_trade_protect.js
 ```
 
-`tbh_lite.js` 是生成的，不要直接改；补丁写在 `build_lite_js.py` 里。
+`tbh_butler.js` 是生成的，不要直接改；补丁写在 `build_js.py` 里。
 
 ## 许可
 

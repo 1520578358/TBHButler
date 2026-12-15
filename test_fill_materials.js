@@ -1,10 +1,10 @@
 // 运行：node --test test_fill_materials.js
-// 取 tbh_lite.js 的真代码，假魔方照游戏程序里 Cube.jmk 的行为写：同一叠可重复放，放满数量后再放会整叠移出并返回 22；
+// 取 tbh_butler.js 的真代码，假魔方照游戏程序里 Cube.jmk 的行为写：同一叠可重复放，放满数量后再放会整叠移出并返回 22；
 // 材料箱（来源 6）按物品编号取，给格子序号取不到。
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
-const src = fs.readFileSync(path.join(__dirname, 'tbh_lite.js'), 'utf8').replace(/\r\n/g, '\n');
+const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8').replace(/\r\n/g, '\n');
 const fn = n => { const i = src.indexOf('\nfunction ' + n + '('); assert.ok(i > 0, n); return src.slice(i, src.indexOf('\n}\n', i) + 3); };
-const section = src.slice(src.indexOf('// ==== TBH Lite: 自己挑材料合成 ===='), src.indexOf('// ==== TBH Lite: 魔方少动手 ===='));
+const section = src.slice(src.indexOf('// ==== TBH Butler: 自己挑材料合成 ===='), src.indexOf('// ==== TBH Butler: 魔方少动手 ===='));
 const PLACE = { 背包: 1, 仓库: 2, 材料仓库: 6 };
 
 // 物品：[编号, uid, 来源, 位置, 数量, 品级]

@@ -5,7 +5,7 @@ import os
 import pytest
 
 import steam_cloud
-import tbh_lite
+import tbh_butler
 
 APP = '3678970'
 
@@ -105,9 +105,9 @@ class Rig:
         self.steam, self.steam_on, self.steam_quits, self.other_app = [], True, True, 0
         monkeypatch.setattr(steam_cloud, 'run_steam', self.run_steam)   # 绝不能碰真的 Steam
         monkeypatch.setattr(steam_cloud, 'running_app', lambda: self.other_app)
-        monkeypatch.setattr(tbh_lite.subprocess, 'run', self.kill)
-        monkeypatch.setattr(tbh_lite.os, 'startfile', self.launched.append, raising=False)
-        c = tbh_lite.Controller(self.logs.append, {'autoRecoverGame': True}, None, None, None)
+        monkeypatch.setattr(tbh_butler.subprocess, 'run', self.kill)
+        monkeypatch.setattr(tbh_butler.os, 'startfile', self.launched.append, raising=False)
+        c = tbh_butler.Controller(self.logs.append, {'autoRecoverGame': True}, None, None, None)
         c.game_pids = lambda: set(self.pids)
         c.steam_running = lambda: self.steam_on
         self.c = c
@@ -201,7 +201,7 @@ def test_stop_cancels_pending_reopen(rig):
 
 
 def test_does_not_attach_again_while_game_is_closing(rig, monkeypatch):
-    monkeypatch.setattr(tbh_lite, 'Instance', lambda *a: pytest.fail('不该再连正在关的游戏'))
+    monkeypatch.setattr(tbh_butler, 'Instance', lambda *a: pytest.fail('不该再连正在关的游戏'))
     rig.c.enabled = True
     rig.c.refresh_status = lambda: None
     rig.c.tick(rig.now + 5)
@@ -274,4 +274,4 @@ def test_slow_steam_exit_is_waited_for_not_killed(rig):
 
 @pytest.mark.parametrize('ship,protect,want', [(True, True, True), (True, False, True), (False, True, True), (False, False, False)])
 def test_prices_are_fetched_for_protection_without_ship(ship, protect, want):
-    assert tbh_lite.needs_prices({'autoTradeShip': ship, 'tradeProtectQualified': protect}) is want
+    assert tbh_butler.needs_prices({'autoTradeShip': ship, 'tradeProtectQualified': protect}) is want

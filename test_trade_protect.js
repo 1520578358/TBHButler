@@ -1,7 +1,7 @@
 // 运行：node --test test_trade_protect.js
-// 取 tbh_lite.js 里的真代码：交易船关着时，能卖的物品仍然不合成、不腐蚀、不进材料箱。
+// 取 tbh_butler.js 里的真代码：交易船关着时，能卖的物品仍然不合成、不腐蚀、不进材料箱。
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
-const src = fs.readFileSync(path.join(__dirname, 'tbh_lite.js'), 'utf8');
+const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); assert.ok(i > 0 && j > i, a); return src.slice(i, j); };
 const code = cut('var g_liteTrade = {', 'var liteOrigTradeFloor') + cut('function liteTradeKeyReason', '// 游戏的物品移动管理器 sj') +
     cut('function liteTradeHoldRow', 'var liteTradeStartLoop');

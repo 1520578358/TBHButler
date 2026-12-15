@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""TBH 助手精简版：自动合成、存仓、腐蚀、开箱（含掉落记录）、自动地图。
-游戏内脚本换成了不卡帧的原生闸门，见 build_lite_js.py。"""
+"""TBH小管家：自动合成、存仓、腐蚀、开箱（含掉落记录）、自动地图。
+游戏内脚本换成了不卡帧的原生闸门，见 build_js.py。"""
 import json
 import os
 import queue
@@ -18,16 +18,18 @@ import frida
 
 import steam_cloud
 
-APP_NAME = 'TBH助手精简版'
+APP_NAME = 'TBH小管家'
+VERSION = '1.0.0'
+CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
 FROZEN = getattr(sys, 'frozen', False)
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 RES_DIR = getattr(sys, '_MEIPASS', APP_DIR)
-JS_PATH = os.path.join(RES_DIR, 'tbh_lite.js')
-ITEMS_PATH = os.path.join(RES_DIR, 'items_lite.json')
-CONFIG_PATH = os.path.join(APP_DIR, 'tbh_lite_config.json')
-LOG_PATH = os.path.join(APP_DIR, 'tbh_lite.log')
+JS_PATH = os.path.join(RES_DIR, 'tbh_butler.js')
+ITEMS_PATH = os.path.join(RES_DIR, 'items.json')
+CONFIG_PATH = os.path.join(APP_DIR, 'tbh_butler_config.json')
+LOG_PATH = os.path.join(APP_DIR, 'tbh_butler.log')
 HISTORY_NAME = 'auto_synthesis_history.jsonl'
 RARE_NAME = 'auto_synthesis_rare_drops.jsonl'
 
@@ -37,7 +39,7 @@ CATEGORIES = [('equipment', '装备'), ('accessory', '首饰'), ('material', '�
 PLAGUE_DIFFICULTIES = ['噩梦', '地狱', '折磨']  # 对应游戏里的 1/2/3
 STAGE_DIFFICULTIES = ['普通', '噩梦', '地狱', '折磨']  # 对应游戏里的 0/1/2/3
 
-# 精简版不提供的功能，启动时一律强制关闭
+# 小管家不提供的功能，启动时一律强制关闭
 FORCED_OFF = {
     'autoBoss': False,
     'autoHalloweenEvent': False, 'instantKill': False,
@@ -104,9 +106,9 @@ DEFAULTS = {
     'tradeProtectQualified': True,
     'tradeKeepSoulstones': True,
 }
-MARKET_PATH = os.path.join(RES_DIR, 'market_lite.json')
-PRICE_CACHE_PATH = os.path.join(APP_DIR, 'tbh_lite_prices.json')
-TRADE_STATE_PATH = os.path.join(APP_DIR, 'tbh_lite_tradeship.json')
+MARKET_PATH = os.path.join(RES_DIR, 'market.json')
+PRICE_CACHE_PATH = os.path.join(APP_DIR, 'tbh_butler_prices.json')
+TRADE_STATE_PATH = os.path.join(APP_DIR, 'tbh_butler_tradeship.json')
 PRICE_BASIS = [('sell', '最低在售价'), ('buy', '最高求购价')]
 
 
@@ -120,7 +122,7 @@ def find_data_file(name):
 
 
 def legacy_config():
-    """原版助手的设置，翻译成精简版的字段。"""
+    """原版助手的设置，翻译成小管家的字段。"""
     for p in (os.path.join(APP_DIR, 'auto_synthesis_config.json'),
               os.path.join(os.path.dirname(APP_DIR), 'auto_synthesis_config.json')):
         if not os.path.exists(p):
@@ -406,7 +408,7 @@ class History:
         return grade, boxes, sorted(rare.values(), key=lambda x: -x['at']), stones, drops
 
 
-# 游戏内脚本会发很多事件，精简版只显示这些频道的日志
+# 游戏内脚本会发很多事件，小管家只显示这些频道的日志
 TBHINDEX_ITEMS_URL = 'https://api.tbhindex.com/api/items'
 TBHINDEX_HOME = 'https://tbhindex.com/'
 FX_URL = 'https://open.er-api.com/v6/latest/BRL'
@@ -1080,7 +1082,7 @@ class Controller(threading.Thread):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(APP_NAME)
+        self.title('%s v%s' % (APP_NAME, VERSION))
         self.geometry('860x960')
         ico = os.path.join(RES_DIR, 'app.ico')
         if os.path.exists(ico):
@@ -1136,6 +1138,8 @@ class App(tk.Tk):
         self.check(top, 'autoStart', '打开就自动开始').pack(side='left', padx=12)
         self.state_label = ttk.Label(top, text='未开始')
         self.state_label.pack(side='right')
+
+        ttk.Label(self, text='%s｜第三方工具，有封号风险' % CREDIT, foreground='#666666').pack(side='bottom', anchor='w', padx=8, pady=(0, 4))
 
         nb = ttk.Notebook(self)
         nb.pack(fill='both', expand=True, **pad)

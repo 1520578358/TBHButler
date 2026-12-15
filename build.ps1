@@ -1,4 +1,4 @@
-﻿# 从原版 TBH助手.exe 生成游戏内脚本，并打包成 dist\TBH助手精简版.exe
+﻿# 从原版 TBH助手.exe 生成游戏内脚本，并打包成 dist\TBH小管家.exe
 # 用法：.\build.ps1 -SourceExe "D:\TBHHelper\TBH助手.exe"
 param(
     [Parameter(Mandatory = $true)][string]$SourceExe,
@@ -12,10 +12,10 @@ try {
     $py = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
     & $py -m pip install -q -r requirements.txt
     if ($LASTEXITCODE) { throw '安装依赖失败' }
-    & $py build_lite_js.py $SourceExe
+    & $py build_js.py $SourceExe
     if ($LASTEXITCODE) { throw '生成游戏内脚本失败（原版 exe 可能不是 v1.4.3）' }
-    & $py -m PyInstaller --noconfirm --onefile --windowed --log-level WARN --name 'TBH助手精简版' --icon app.ico `
-        --add-data 'tbh_lite.js;.' --add-data 'items_lite.json;.' --add-data 'market_lite.json;.' --add-data 'app.ico;.' tbh_lite.py
+    & $py -m PyInstaller --noconfirm --onefile --windowed --log-level WARN --name 'TBH小管家' --icon app.ico `
+        --add-data 'tbh_butler.js;.' --add-data 'items.json;.' --add-data 'market.json;.' --add-data 'app.ico;.' tbh_butler.py
     if ($LASTEXITCODE) { throw '打包失败' }
-    Write-Host '完成：dist\TBH助手精简版.exe'
+    Write-Host '完成：dist\TBH小管家.exe'
 } finally { Pop-Location }

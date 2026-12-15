@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""从原版 TBH助手.exe 里取出游戏内脚本，打上精简/防卡补丁，生成 tbh_lite.js。
+"""从原版 TBH助手.exe 里取出游戏内脚本，打上防卡补丁，生成 tbh_butler.js。
 
-用法：python build_lite_js.py [原版exe路径]   （默认 ..\\TBH助手.exe）
+用法：python build_js.py 原版TBH助手.exe的路径
 
 原版卡游戏的根源：脚本在 EventSystem.Update 上挂了一个“每帧进 JS”的钩子。
 Frida 的 JS 运行时同一时刻只能被一个线程占用，所以只要脚本线程在干活
@@ -13,7 +13,7 @@ Frida 的 JS 运行时同一时刻只能被一个线程占用，所以只要脚�
    只有真的有存仓/腐蚀动作要在主线程执行时，才调一次 JS。
 2. 去掉没用的常驻定时器（状态文件转储、交易船探针、启动诊断）；开箱结果监听
    只在开了自动开箱时才装。
-3. 其余逻辑保持原样，功能开关由 tbh_lite.py 控制，只开存仓、腐蚀、开箱、自动地图、合成。
+3. 其余逻辑保持原样，功能开关由 tbh_butler.py 控制，只开存仓、腐蚀、开箱、自动地图、合成。
 4. 合成、存仓、腐蚀之间的协调写在 FOOTER_JS 里（覆盖原函数，不改原文）。
 """
 import os
@@ -65,7 +65,7 @@ def build_items(exe_path):
         else:
             cat = '其他'
         out[item_id] = [v.get('zh') or v.get('en') or item_id, cat, v.get('gradeZh') or '']
-    path = os.path.join(HERE, 'items_lite.json')
+    path = os.path.join(HERE, 'items.json')
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(out, f, ensure_ascii=False, separators=(',', ':'))
     print('已生成', path, len(out), '个物品')
@@ -82,14 +82,14 @@ def build_items(exe_path):
                 market[item_id] = ['%s (%s) %s' % (en, grade, edition)]
         else:
             market[item_id] = [en] + (['%s (%s)' % (en, grade)] if grade else [])
-    path = os.path.join(HERE, 'market_lite.json')
+    path = os.path.join(HERE, 'market.json')
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(market, f, ensure_ascii=False, separators=(',', ':'))
     print('已生成', path, len(market), '个可交易物品')
 
 
 GATE_JS = r'''
-// ==== TBH Lite: 原生每帧闸门（替代每帧进 JS 的钩子）====
+// ==== TBH Butler: 原生每帧闸门（替代每帧进 JS 的钩子）====
 var g_liteGate = null;
 function tbhLiteGateSync() {
     if (!g_liteGate) return;
@@ -137,7 +137,7 @@ function tbhLiteAttachGate(target, callbacks) {
 
 
 FOOTER_JS = r'''
-// ==== TBH Lite: 精简状态接口 ====
+// ==== TBH Butler: 精简状态接口 ====
 var g_liteAccount = null;
 rpc.exports.litestatus = function () {
     if (!g_liteAccount) { try { g_liteAccount = readAccountIdentity(); } catch (e) {} }
@@ -169,7 +169,7 @@ rpc.exports.litestatus = function () {
     });
 };
 
-// ==== TBH Lite: 合成、存仓、腐蚀互不抢物品 ====
+// ==== TBH Butler: 合成、存仓、腐蚀互不抢物品 ====
 // 原版的三个问题：
 // 1. 腐蚀按品级上限销毁物品时不管合成正在攒的同类物品，两边品级范围重叠就互相抢。
 //    这里改成按类别分界：某类开了腐蚀，合成只做这类里高于腐蚀上限的品级。
@@ -280,7 +280,7 @@ function liteEnrichProduced(rows, logRows) {
     return rows;
 }
 
-// ==== TBH Lite: 按污染度切图 ====
+// ==== TBH Butler: 按污染度切图 ====
 // 污染度 >= 进入值：去设定的瘟疫层（沿用原版瘟疫切图流程）；
 // 污染度 <  离开值：回到用户记下的普通图。中间区间保持当前去向，避免来回切。
 var g_liteMapRule = { enabled: false, enter: 300, leave: 100, normalStageKey: 0 };
@@ -635,7 +635,7 @@ rpc.exports.litecurrentstage = function () {
         usable: stage.stageType === 0 && !currentStageIsBossOrPumpkin(stage) });
 };
 
-// ==== TBH Lite: 材料先放材料箱 ====
+// ==== TBH Butler: 材料先放材料箱 ====
 // 用游戏自己“仓库 < 背包”按钮在材料箱页里调用的同一个函数 sj.itw(INVENTORY=1, MATERIALSTASH=6)：
 // 游戏会把背包里能进材料箱的材料全部放进去，其他东西不动。
 // 只在“存放全部物品”模式下用（这个函数没法只挑一部分材料）；合成正占着材料时先等。
@@ -791,7 +791,7 @@ rpc.exports.litematerialprobe = function () {
         sample: mats.slice(0, 5).map(function (r) { return [r.itemKey, r.grade, r.quantity || 1]; }) });
 };
 
-// ==== TBH Lite: 交易船按“有没有人要”过滤 ====
+// ==== TBH Butler: 交易船按“有没有人要”过滤 ====
 // 价格和求购数据由助手程序从 TBH Index 批量取来（它汇总的就是 Steam 市场的最低在售价、
 // 最高求购价、24 小时成交量），通过 litesetmarket 推进来。原版只看价格，这里再加三条：
 // 必须有求购单、最高求购价下限、24 小时成交量下限；灵魂石默认不上船（进瘟疫要用）。
@@ -860,7 +860,7 @@ tradeShipSource = function (row) {
 
 // 交易船格子冷却结束后显示的 X 是这一格的“下载”按钮：把已上传的物品从 Steam 拿回游戏。
 // 2026-12-13 实测：迅捷弩箭上传 8 小时后被点了 X，直接回到了背包，随后又被重新上传。
-// 原版拿它“腾格子”，等于把要卖的东西撤回来。精简版不点 X：四格占满就等，
+// 原版拿它“腾格子”，等于把要卖的东西撤回来。小管家不点 X：四格占满就等，
 // 物品在 Steam 上卖掉或你自己在游戏里处理后格子空出来，再接着放。
 processCurrentTradeSlotProbe = function () {
     g_tradeShipProbeQueued = false;
@@ -966,7 +966,7 @@ rpc.exports.litetradeview = function () {
     });
 };
 
-// ==== TBH Lite: 蓝色及以下制作材料先制作成装备，成品交给腐蚀 ====
+// ==== TBH Butler: 蓝色及以下制作材料先制作成装备，成品交给腐蚀 ====
 // 魔方“制作”配方（ERecipeType.CRAFTING=2）按档位用矿石/锭做一件随机装备：
 // 1 档木材/皮革，2 档石头/铜块，3-4 档青铜锭/铁锭，5 档银锭/金锭……每档还要金币和等级。
 // 2026-12-13 实测：Cube.jkj(档位配方) 选档，Cube.jjt(EItemCraftingType) 选部位，
@@ -1257,7 +1257,7 @@ startLoop = function (configJson) {
     return liteCraftStartLoop.apply(this, arguments);
 };
 
-// ==== TBH Lite: 服务器错误提示 ====
+// ==== TBH Butler: 服务器错误提示 ====
 // 游戏遇到服务器报错（5001 物品对不上、9005 Steam 暂不可用等）时调 bex.olf 弹出
 // ServerPopUpObject。有两种：带确认按钮的，点掉就能继续；不带按钮的，游戏同时把
 // Time.timeScale 设成 0 停住，只能重开游戏。这里只负责看见它、能点就点确认，
@@ -1339,7 +1339,7 @@ function liteProcessServerPopupOk(item) {
     dispatchCurrentTradeButton(resolveCurrentTradeBridge(), res.button, '服务器错误提示确认');
 }
 
-// ==== TBH Lite: 自己挑材料合成 ====
+// ==== TBH Butler: 自己挑材料合成 ====
 // 游戏的自动填充不知道哪些材料要留着卖，选到了就整批作废。材料填不成时，脚本从同一品级、
 // 不受保护的材料里自己挑 9 个，用玩家点材料时的同一个函数 Cube.jmk(来源, 位置) 一个个放。
 // 材料箱（来源 6）的“位置”是物品编号，不是第几格：游戏按物品编号查字典，点材料箱里的材料传的也是它。
@@ -1418,7 +1418,7 @@ tryNativeSynthesisAutoFill = function (bridge, item, batch) {
     }
 };
 
-// ==== TBH Lite: 魔方少动手 ====
+// ==== TBH Butler: 魔方少动手 ====
 // 2026-12-15 日志：11 小时里自动填充试了六千多次，只有 14 次真的合成。要卖的材料受保护不能合，
 // 游戏的自动填充却总先放它，脚本清空、换 9 档重试，一分钟后又来一遍。
 // 现在同一组填不成就隔 10 分钟、再不成隔 30 分钟；合成、腐蚀、制作两次提交之间至少隔 6 秒。
@@ -1478,7 +1478,7 @@ liteProcessCraft = function () {
     finally { if (g_liteCraft.pending && g_liteCraft.pending !== before) g_liteCubePace.at = Date.now(); }
 };
 
-// ==== TBH Lite: 魔方窗口开着时脚本让开 ====
+// ==== TBH Butler: 魔方窗口开着时脚本让开 ====
 // 合成、腐蚀、制作都借用游戏里唯一的那个魔方：每次动手前清空槽位、切换配方。
 // 玩家开着魔方用“移除”之类的功能时，放进去的装备会被清掉、配方会被切走。
 // 所以魔方窗口开着就不开新任务（存仓也停，免得把放进魔方的装备搬走），关上后继续。
@@ -1648,19 +1648,16 @@ def patch(src):
 
 
 def main():
-    exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, '..', 'TBH助手.exe')
+    if len(sys.argv) != 2:
+        sys.exit('用法：python build_js.py 原版TBH助手.exe的路径')
+    exe = sys.argv[1]
     src = extract_js(exe)
     out = patch(src)
-    path = os.path.join(HERE, 'tbh_lite.js')
+    path = os.path.join(HERE, 'tbh_butler.js')
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(out)
     print('已生成', path, len(out), '字节')
     build_items(exe)
-    ico = os.path.join(HERE, 'app.ico')
-    if not os.path.exists(ico):
-        with open(ico, 'wb') as f:
-            f.write(extract_file(exe, 'app_icon.ico'))
-        print('已生成', ico)
 
 
 if __name__ == '__main__':

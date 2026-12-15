@@ -1,15 +1,14 @@
 # 原版程序，以及从原版程序生成的文件（版权归原作者，不放进仓库）
 *.exe
 *.exe.*
-app.ico
-tbh_lite.js
-items_lite.json
-market_lite.json
+tbh_butler.js
+items.json
+market.json
 
 # 个人设置、日志、账号相关数据
-tbh_lite_config.json
-tbh_lite_prices.json
-tbh_lite_tradeship.json
+tbh_butler_config.json
+tbh_butler_prices.json
+tbh_butler_tradeship.json
 auto_synthesis_*
 *.log
 *.log.old
