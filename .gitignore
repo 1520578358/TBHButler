@@ -1,0 +1,24 @@
+# 原版程序，以及从原版程序生成的文件（版权归原作者，不放进仓库）
+*.exe
+*.exe.*
+app.ico
+tbh_lite.js
+items_lite.json
+market_lite.json
+
+# 个人设置、日志、账号相关数据
+tbh_lite_config.json
+tbh_lite_prices.json
+tbh_lite_tradeship.json
+auto_synthesis_*
+*.log
+*.log.old
+*.bak*
+
+# 打包和测试产物
+.venv/
+build/
+dist/
+*.spec
+__pycache__/
+.pytest_cache/

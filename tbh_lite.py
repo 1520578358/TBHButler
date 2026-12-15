@@ -1,0 +1,1566 @@
+# -*- coding: utf-8 -*-
+"""TBH 助手精简版：自动合成、存仓、腐蚀、开箱（含掉落记录）、自动地图。
+游戏内脚本换成了不卡帧的原生闸门，见 build_lite_js.py。"""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+import tkinter as tk
+from tkinter import ttk
+
+import frida
+
+import steam_cloud
+
+APP_NAME = 'TBH助手精简版'
+GAME_EXE = 'taskbarhero.exe'
+STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
+FROZEN = getattr(sys, 'frozen', False)
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
+RES_DIR = getattr(sys, '_MEIPASS', APP_DIR)
+JS_PATH = os.path.join(RES_DIR, 'tbh_lite.js')
+ITEMS_PATH = os.path.join(RES_DIR, 'items_lite.json')
+CONFIG_PATH = os.path.join(APP_DIR, 'tbh_lite_config.json')
+LOG_PATH = os.path.join(APP_DIR, 'tbh_lite.log')
+HISTORY_NAME = 'auto_synthesis_history.jsonl'
+RARE_NAME = 'auto_synthesis_rare_drops.jsonl'
+
+GRADES = ['普通', '罕见', '稀有', '传奇', '不朽', '至宝', '超凡', '天界', '神圣', '宇宙']
+RARE_GRADES = {'超凡', '天界', '神圣', '宇宙'}
+CATEGORIES = [('equipment', '装备'), ('accessory', '首饰'), ('material', '材料'), ('relic', '圣物')]
+PLAGUE_DIFFICULTIES = ['噩梦', '地狱', '折磨']  # 对应游戏里的 1/2/3
+STAGE_DIFFICULTIES = ['普通', '噩梦', '地狱', '折磨']  # 对应游戏里的 0/1/2/3
+
+# 精简版不提供的功能，启动时一律强制关闭
+FORCED_OFF = {
+    'autoBoss': False,
+    'autoHalloweenEvent': False, 'instantKill': False,
+    'godMode': False, 'waveLock': False, 'memoryClean': False, 'showDropPreview': False,
+    'plaguePriceScanEnabled': False, 'autoRestartGame': False,
+}
+
+SYNTH_CATEGORIES = [('equipment', '装备'), ('accessory', '首饰'), ('material', '材料')]
+# 铭刻材料 = 普通/非凡/稀有/传说/不朽/奥术/超越/天界/神圣/宇宙 铭文卷轴
+INSCRIPTION_ITEM_KEYS = [130001, 131001, 132001, 133001, 134001, 135001, 136001, 137001, 138001, 139001]
+
+DEFAULTS = {
+    'mainEnabled': True,
+    'categories': {'equipment': True, 'accessory': True, 'material': True},
+    'maxGrades': {'equipment': 8, 'accessory': 8, 'material': 8},
+    'sameLevelSynthesis': True,
+    'synthSkipInscription': True,
+    'autoDepositUnsynthable': True,
+    'autoDepositAllItems': True,
+    'materialStashFirst': True,
+    'autoDepositIntervalMinutes': 10,
+    'autoCorrosion': True,
+    'autoCraft': False,
+    'craftMaxGrade': 2,
+    'corrosionCategoryRules': {
+        'equipment': {'enabled': True, 'maxGrade': 6},
+        'accessory': {'enabled': True, 'maxGrade': 4},
+        'material': {'enabled': False, 'maxGrade': 4},
+        'relic': {'enabled': False, 'maxGrade': 4},
+    },
+    'corrosionWarehouseThresholdPercent': 50,
+    'corrosionPollutionThreshold': 300,
+    'corrosionMinimumIntervalMinutes': 5,
+    'corrosionIncludeStash': False,
+    'corrosionProtectSoulstones': True,
+    'corrosionProtectOfferingMaterials': True,
+    'corrosionProtectJackTickets': True,
+    'corrosionProtectRelics': True,
+    'corrosionExcludeOfferingCoins': True,
+    'autoOpenBoxes': True,
+    'boxScanIntervalSeconds': 15,
+    'autoRecoverGame': True,
+    'autoPlagueMapEnabled': False,
+    'autoPlagueDifficulty': 3,
+    'autoPlagueStageNo': 20,
+    'mapByPollution': True,
+    'mapPollutionEnter': 300,
+    'mapPollutionLeave': 100,
+    'normalDifficulty': 3,
+    'normalAct': 3,
+    'normalStage': 9,
+    'autoPlagueCheckIntervalMinutes': 7,
+    'mapSwitchMinimumIntervalSeconds': 10,
+    'scanIntervalSeconds': 15,
+    'autoStart': False,
+    # 自动交易船：把物品放进游戏的交易船，冷却结束后进 Steam 库存
+    'autoTradeShip': False,
+    'autoTradeShipIntervalMinutes': 3,
+    'autoTradeShipMinPriceCny': 0.5,
+    'tradePriceBasis': 'sell',          # sell = 最低在售价（原版做法），buy = 最高求购价
+    'tradeRequireBuyOrder': True,
+    'tradeMinBuyCny': 0.0,
+    'tradeMinVolume': 0,
+    'tradeProtectQualified': True,
+    'tradeKeepSoulstones': True,
+}
+MARKET_PATH = os.path.join(RES_DIR, 'market_lite.json')
+PRICE_CACHE_PATH = os.path.join(APP_DIR, 'tbh_lite_prices.json')
+TRADE_STATE_PATH = os.path.join(APP_DIR, 'tbh_lite_tradeship.json')
+PRICE_BASIS = [('sell', '最低在售价'), ('buy', '最高求购价')]
+
+
+def find_data_file(name):
+    """掉落记录和原版助手共用一份：先找程序目录，再找上一级（原版目录）。"""
+    for d in (APP_DIR, os.path.dirname(APP_DIR)):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(APP_DIR, name)
+
+
+def legacy_config():
+    """原版助手的设置，翻译成精简版的字段。"""
+    for p in (os.path.join(APP_DIR, 'auto_synthesis_config.json'),
+              os.path.join(os.path.dirname(APP_DIR), 'auto_synthesis_config.json')):
+        if not os.path.exists(p):
+            continue
+        try:
+            cfg = json.load(open(p, encoding='utf-8'))
+        except Exception:
+            return {}
+        out = {k: v for k, v in cfg.items() if k in DEFAULTS}
+        if cfg.get('autoDepositCooldownMs'):
+            out['autoDepositIntervalMinutes'] = max(1, int(cfg['autoDepositCooldownMs']) // 60000)
+        if cfg.get('corrosionMinimumIntervalMs'):
+            out['corrosionMinimumIntervalMinutes'] = max(1, int(cfg['corrosionMinimumIntervalMs']) // 60000)
+        if cfg.get('autoPlagueCheckIntervalMs'):
+            out['autoPlagueCheckIntervalMinutes'] = max(1, int(cfg['autoPlagueCheckIntervalMs']) // 60000)
+        last = cfg.get('lastAutomationSettings') or {}
+        for key in ('mainEnabled', 'autoDepositUnsynthable', 'autoCorrosion', 'autoOpenBoxes', 'autoPlagueMapEnabled'):
+            if key in last:
+                out[key] = bool(last[key])
+        out.pop('boxScanIntervalMs', None)
+        return out
+    return {}
+
+
+def load_config():
+    cfg = {}
+    if os.path.exists(CONFIG_PATH):
+        try:
+            cfg = json.load(open(CONFIG_PATH, encoding='utf-8'))
+        except Exception:
+            cfg = {}
+    legacy = legacy_config()
+    merged = json.loads(json.dumps(DEFAULTS))
+    for key in DEFAULTS:
+        if key in cfg:
+            merged[key] = cfg[key]
+        elif key in legacy:
+            merged[key] = legacy[key]
+    for key in ('categories', 'maxGrades'):
+        value = json.loads(json.dumps(DEFAULTS[key]))
+        value.update(legacy.get(key) or {})
+        value.update(cfg.get(key) or {})
+        merged[key] = value
+    rules = json.loads(json.dumps(DEFAULTS['corrosionCategoryRules']))
+    rules.update(legacy.get('corrosionCategoryRules') or {})
+    rules.update(cfg.get('corrosionCategoryRules') or {})
+    merged['corrosionCategoryRules'] = rules
+    return merged
+
+
+def save_config(cfg):
+    tmp = CONFIG_PATH + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def craft_material_keys(max_grade):
+    """制作用的矿石、锭：物品键 14xxxx，千位是品级（0 普通、1 罕见、2 稀有）。"""
+    keys = []
+    try:
+        items = json.load(open(ITEMS_PATH, encoding='utf-8'))
+    except Exception:
+        items = {}
+    for key in items:
+        k = int(key) if key.isdigit() else 0
+        if 140000 <= k < 150000 and (k // 1000) % 10 <= max_grade:
+            keys.append(k)
+    return sorted(keys)
+
+
+def needs_prices(cfg):
+    """交易船要按价格挑东西；交易船关着时，保护能卖的物品不被合成、腐蚀也要看价格。"""
+    return bool(cfg.get('autoTradeShip') or cfg.get('tradeProtectQualified', True))
+
+
+def runtime_config(cfg, trade_state=None):
+    """把界面设置翻译成游戏内脚本 start() 认识的配置。"""
+    out = dict(cfg)
+    out.update(FORCED_OFF)
+    out['executeMode'] = 'native'
+    out['mode'] = 'synthesis'
+    out['threshold'] = 9
+    out['intervalMs'] = max(5, int(cfg.get('scanIntervalSeconds', 15))) * 1000
+    out['autoDepositCooldownMs'] = max(1, int(cfg.get('autoDepositIntervalMinutes', 10))) * 60000
+    out['corrosionMinimumIntervalMs'] = max(1, int(cfg.get('corrosionMinimumIntervalMinutes', 5))) * 60000
+    out['boxScanIntervalMs'] = max(15, int(cfg.get('boxScanIntervalSeconds', 15))) * 1000
+    out['autoPlagueCheckIntervalMs'] = max(1, int(cfg.get('autoPlagueCheckIntervalMinutes', 7))) * 60000
+    # 普通关卡 key = (难度+1)*1000 + 章*100 + 关，游戏内脚本会再用关卡缓存核对一遍
+    # 原版脚本自带“合成忽略列表”：列表里的物品不进合成，也不会被腐蚀
+    out['synthesisIgnoreItemIds'] = list(INSCRIPTION_ITEM_KEYS) if cfg.get('synthSkipInscription', True) else []
+    # 制作：蓝色及以下的矿石、锭（14xxxx）留给魔方制作，不进合成（合成忽略列表同时挡住腐蚀）
+    out['liteCraft'] = bool(cfg.get('autoCraft'))
+    out['liteCraftMaxGrade'] = max(0, min(2, int(cfg.get('craftMaxGrade', 2))))
+    if out['liteCraft']:
+        out['synthesisIgnoreItemIds'] = out['synthesisIgnoreItemIds'] + craft_material_keys(out['liteCraftMaxGrade'])
+    out['normalStageKey'] = ((int(cfg.get('normalDifficulty', 3)) + 1) * 1000 +
+                             int(cfg.get('normalAct', 3)) * 100 + int(cfg.get('normalStage', 9)))
+    # 交易船：一次检查放一件，按价格从高到低；不设价格上限
+    out['autoTradeShip'] = bool(cfg.get('autoTradeShip'))
+    out['autoTradeShipIntervalMs'] = max(1, int(cfg.get('autoTradeShipIntervalMinutes', 3))) * 60000
+    out['autoTradeShipPriceMode'] = 'highest'
+    out['autoTradeShipMaxPriceCny'] = 0
+    out['autoTradeShipMinPriceCny'] = max(0.0, float(cfg.get('autoTradeShipMinPriceCny', 0.5)))
+    if trade_state:
+        out['tradeShipLockedUids'] = list(trade_state.get('lockedUids') or [])
+        out['tradeShipDeferredItems'] = list(trade_state.get('deferredItems') or [])
+    return out
+
+
+def local_iso(ms):
+    t = time.localtime(ms / 1000.0)
+    off = t.tm_gmtoff
+    sign = '+' if off >= 0 else '-'
+    off = abs(off)
+    return time.strftime('%Y-%m-%dT%H:%M:%S', t) + '%s%02d:%02d' % (sign, off // 3600, off % 3600 // 60)
+
+
+class Logger:
+    def __init__(self):
+        self.q = queue.Queue()
+        self.lock = threading.Lock()
+
+    def __call__(self, text):
+        line = time.strftime('%H:%M:%S ') + str(text)
+        self.q.put(line)
+        with self.lock:
+            try:
+                if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2 * 1024 * 1024:
+                    os.replace(LOG_PATH, LOG_PATH + '.old')
+                with open(LOG_PATH, 'a', encoding='utf-8') as f:
+                    f.write(time.strftime('%Y-%m-%d ') + line + '\n')
+            except Exception:
+                pass
+
+
+class History:
+    """开箱掉落记录，格式与原版助手的 auto_synthesis_history.jsonl 相同，可以互相读。"""
+
+    def __init__(self, log):
+        self.log = log
+        self.lock = threading.Lock()
+        self.path = find_data_file(HISTORY_NAME)
+        self.rare_path = find_data_file(RARE_NAME)
+        try:
+            self.items = json.load(open(ITEMS_PATH, encoding='utf-8'))
+        except Exception:
+            self.items = {}
+        self.seen = None
+
+    def _load_seen(self):
+        seen = set()
+        for p in (self.path, self.rare_path):
+            if not os.path.exists(p):
+                continue
+            with open(p, encoding='utf-8') as f:
+                for line in f:
+                    try:
+                        seen.add(json.loads(line).get('eventId'))
+                    except Exception:
+                        pass
+        self.seen = seen
+
+    def _append(self, path, row):
+        if row['eventId'] in self.seen:
+            return False
+        self.seen.add(row['eventId'])
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
+        return True
+
+    def _produced(self, rows):
+        out = []
+        for r in rows or []:
+            item_id = int(r.get('itemId') or 0)
+            count = int(r.get('count') or 0)
+            if item_id <= 0 or count <= 0:
+                continue
+            name, cat, fixed_grade = self.items.get(str(item_id), [str(item_id), '其他', ''])
+            out.append({'itemId': item_id, 'name': name, 'category': cat,
+                        'grade': r.get('grade') or fixed_grade or '未知', 'count': count})
+        return out
+
+    def record(self, pid, p):
+        kind = p.get('type')
+        if kind not in ('auto_box_open_result', 'auto_box_loot_observed'):
+            return
+        try:
+            with self.lock:
+                if self.seen is None:
+                    self._load_seen()
+                self._record(pid, p)
+        except Exception as e:
+            self.log('写掉落记录失败：%s' % e)
+
+    def _record(self, pid, p):
+        at = int(p.get('confirmedAt') or time.time() * 1000)
+        base = {'confirmedAt': at, 'time': local_iso(at), 'pid': pid,
+                'boxType': p.get('boxType', -1), 'boxTypeName': p.get('boxTypeName') or '未知宝箱'}
+        event_id = str(p.get('eventId') or '')
+        if not event_id:
+            return
+        if p.get('type') == 'auto_box_loot_observed':
+            loot_id = event_id
+            parent = None
+        else:
+            if not p.get('success'):
+                return
+            box = {'eventId': event_id, 'kind': 'box'}
+            box.update(base)
+            box.update({'mapName': '', 'consumedCount': int(p.get('consumedCount') or 0), 'produced': []})
+            self._append(self.path, box)
+            if p.get('lootDetection') == 'awaiting-loot-details':
+                return
+            loot_id = event_id + ':drops'
+            parent = event_id
+        produced = self._produced(p.get('produced'))
+        if not produced:
+            return
+        loot = {'eventId': loot_id}
+        if parent:
+            loot['parentEventId'] = parent
+        loot['kind'] = 'box-loot'
+        loot.update(base)
+        loot.update({'mapName': p.get('mapName') or '', 'produced': produced})
+        self._append(self.path, loot)
+        rare = [{'itemId': r['itemId'], 'grade': r['grade'], 'name': r['name'], 'count': r['count']}
+                for r in produced if r['grade'] in RARE_GRADES]
+        if rare and self._append(self.rare_path, {
+                'eventId': loot_id + ':rare', 'sourceEventId': loot_id, 'kind': 'rare-loot',
+                'confirmedAt': at, 'time': base['time'], 'pid': pid,
+                'mapName': loot['mapName'], 'produced': rare}):
+            self.log('[%d] 珍品掉落：%s' % (pid, '、'.join('%s（%s）x%d' % (r['name'], r['grade'], r['count']) for r in rare)))
+
+    def stats(self):
+        """品质概率 = 各品质掉落数量 / 装备材料掉落总数。灵魂石单独统计，宝箱不计入。"""
+        now = time.time() * 1000
+        day_ago = now - 24 * 3600 * 1000
+        grade = {'day': {}, 'all': {}}
+        boxes = {'day': {}, 'all': {}}
+        rare = {}
+        stones = {'day': {}, 'all': {}}
+        drops = {'day': 0, 'all': 0}
+        with self.lock:
+            paths = [self.path] if os.path.exists(self.path) else []
+            for path in paths:
+                with open(path, encoding='utf-8') as f:
+                    for line in f:
+                        try:
+                            r = json.loads(line)
+                        except Exception:
+                            continue
+                        at = r.get('confirmedAt') or 0
+                        windows = ('day', 'all') if at >= day_ago else ('all',)
+                        if r.get('kind') == 'box':
+                            name = r.get('boxTypeName') or '未知宝箱'
+                            for w in windows:
+                                boxes[w][name] = boxes[w].get(name, 0) + int(r.get('consumedCount') or 0)
+                        elif r.get('kind') == 'box-loot':
+                            for p in r.get('produced') or []:
+                                item_id = str(p.get('itemId') or '')
+                                n = int(p.get('count') or 1)
+                                if p.get('category') == '其他':
+                                    continue  # 宝箱
+                                for w in windows:
+                                    drops[w] += n
+                                if item_id.startswith('19'):  # 灵魂石
+                                    name = p.get('name') or item_id
+                                    for w in windows:
+                                        stones[w][name] = stones[w].get(name, 0) + n
+                                    continue
+                                g = p.get('grade') or '未知'
+                                for w in windows:
+                                    grade[w][g] = grade[w].get(g, 0) + n
+                                if g in RARE_GRADES:
+                                    key = (item_id, g)
+                                    row = rare.setdefault(key, {'name': p.get('name') or item_id, 'grade': g,
+                                                                'count': 0, 'at': 0, 'map': ''})
+                                    row['count'] += n
+                                    if at >= row['at']:
+                                        row['at'] = at
+                                        row['map'] = r.get('mapName') or ''
+        return grade, boxes, sorted(rare.values(), key=lambda x: -x['at']), stones, drops
+
+
+# 游戏内脚本会发很多事件，精简版只显示这些频道的日志
+TBHINDEX_ITEMS_URL = 'https://api.tbhindex.com/api/items'
+TBHINDEX_HOME = 'https://tbhindex.com/'
+FX_URL = 'https://open.er-api.com/v6/latest/BRL'
+# TBH Index 网站把美元换成人民币的参数（网站脚本里的 CNY 配置），取不到时用这份
+CNY_PROFILE_FALLBACK = {'b': -0.0413, 'tick': 0.01, 'rateAdj': 1.0317}
+CNY_MIN = 0.21          # Steam 最低挂单 $0.03，网站按这个人民币下限显示
+PRICE_MAX_AGE = 24 * 3600
+SCRIPT_URL_RE = re.compile(r'(?:src|href)=["\']([^"\']*/index-[^"\']+\.js)["\']')
+
+
+def http_get(url, as_json=True, timeout=30):
+    """只带通用浏览器头，不带任何账号或个人信息。"""
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'Mozilla/5.0', 'Referer': TBHINDEX_HOME, 'Origin': 'https://tbhindex.com',
+        'Accept': 'application/json, text/plain, */*'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        text = r.read().decode('utf-8', 'replace')
+    return json.loads(text) if as_json else text
+
+
+def usd_number(value):
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else 0.0
+    m = re.search(r'\d+(?:\.\d+)?', str(value or '').replace(',', ''))
+    return float(m.group(0)) if m else 0.0
+
+
+class MarketService(threading.Thread):
+    """一次请求 TBH Index 拿全部物品的 Steam 市场数据：最低在售价、最高求购价、24 小时成交量。
+    换算人民币用网站同一套规则。每小时刷新一次，结果存盘，助手重开后先用存盘的。"""
+    REFRESH_SECONDS = 3600
+    RETRY_SECONDS = 300
+
+    def __init__(self, log):
+        super().__init__(daemon=True)
+        self.log = log
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.wanted = False
+        self.next_at = 0
+        self.version = 0
+        self.status = '还没取过价格'
+        try:
+            self.names = json.load(open(MARKET_PATH, encoding='utf-8'))
+        except Exception:
+            self.names = {}
+        self.data = None
+        try:
+            cached = json.load(open(PRICE_CACHE_PATH, encoding='utf-8'))
+            if cached.get('items') and time.time() - float(cached.get('updatedAt', 0)) < PRICE_MAX_AGE:
+                self.data = cached
+                self.version = 1
+                self.next_at = float(cached['updatedAt']) + self.REFRESH_SECONDS
+                self.status = self.summary(cached)
+        except Exception:
+            pass
+
+    def request(self, force=False):
+        self.wanted = True
+        if force:
+            self.next_at = 0
+        self.wake.set()
+
+    def run(self):
+        while True:
+            self.wake.wait(30)
+            self.wake.clear()
+            if not self.wanted or time.time() < self.next_at:
+                continue
+            try:
+                self.status = '正在从 TBH Index 读取价格…'
+                data = self.fetch()
+                with self.lock:
+                    self.data = data
+                    self.version += 1
+                self.next_at = time.time() + self.REFRESH_SECONDS
+                self.status = self.summary(data)
+                self.log('[交易船] ' + self.status)
+                try:
+                    tmp = PRICE_CACHE_PATH + '.tmp'
+                    with open(tmp, 'w', encoding='utf-8') as f:
+                        json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+                    os.replace(tmp, PRICE_CACHE_PATH)
+                except Exception:
+                    pass
+            except Exception as e:
+                self.next_at = time.time() + self.RETRY_SECONDS
+                self.status = '读取价格失败：%s；5 分钟后重试' % (str(e)[:120] or type(e).__name__)
+                self.log('[交易船] ' + self.status)
+
+    @staticmethod
+    def summary(data):
+        items = data.get('items') or {}
+        return '价格 %s 更新：%d 种可交易物品有报价，其中 %d 种有人求购（TBH Index / Steam 市场）' % (
+            time.strftime('%m-%d %H:%M', time.localtime(float(data.get('updatedAt', 0)))),
+            sum(1 for r in items.values() if r.get('s', 0) > 0),
+            sum(1 for r in items.values() if r.get('b', 0) > 0))
+
+    def currency_profile(self):
+        try:
+            html = http_get(TBHINDEX_HOME, as_json=False)
+            url = SCRIPT_URL_RE.search(html).group(1)
+            if not url.startswith('https://'):
+                url = TBHINDEX_HOME + url.lstrip('/')
+            m = re.search(r'CNY:\{b:([^,]+),tick:([^,]+),rateAdj:([^}]+)\}', http_get(url, as_json=False))
+            b, tick, adj = (float(x) for x in m.groups())
+            if tick > 0 and 0.5 < adj < 2 and abs(b) < 5:
+                return {'b': b, 'tick': tick, 'rateAdj': adj}
+        except Exception:
+            pass
+        return dict(CNY_PROFILE_FALLBACK)
+
+    def fetch(self):
+        payload = http_get(TBHINDEX_ITEMS_URL)
+        rows = payload.get('items') if isinstance(payload, dict) else payload
+        if not rows:
+            raise ValueError('TBH Index 返回的物品列表是空的')
+        rates = (http_get(FX_URL).get('rates') or {})
+        if not rates.get('USD') or not rates.get('CNY'):
+            raise ValueError('汇率接口没给出美元/人民币汇率')
+        cny_per_usd = float(rates['CNY']) / float(rates['USD'])
+        prof = self.currency_profile()
+
+        def cny(usd):
+            if not usd > 0:
+                return 0.0
+            v = max(CNY_MIN, cny_per_usd * prof['rateAdj'] * usd + prof['b'])
+            return round(round(v / prof['tick']) * prof['tick'], 2)
+
+        by_name = {str(r.get('market_hash_name') or ''): r for r in rows if isinstance(r, dict)}
+        items = {}
+        for key, names in self.names.items():
+            row = next((by_name[n] for n in names if n in by_name), None)
+            if not row:
+                continue
+            sell = usd_number(row.get('lowest_sell_order')) or usd_number(row.get('lowest_price'))
+            buy = usd_number(row.get('highest_buy_order'))
+            items[key] = {'n': row.get('market_hash_name'), 's': cny(sell), 'b': cny(buy),
+                          'v': int(usd_number(row.get('volume'))), 'su': sell, 'bu': buy,
+                          't': str(row.get('orderbook_updated_at') or row.get('price_updated_at') or '')}
+        if not items:
+            raise ValueError('TBH Index 的物品名和游戏物品一个都没对上')
+        return {'updatedAt': int(time.time()), 'cnyPerUsd': cny_per_usd, 'profile': prof, 'items': items}
+
+    def payload(self, basis):
+        """给游戏内脚本 litesetmarket 的数据；超过 24 小时的旧数据不给。"""
+        with self.lock:
+            data = self.data
+        if not data or time.time() - float(data.get('updatedAt', 0)) > PRICE_MAX_AGE:
+            return None
+        items = {}
+        for key, r in data['items'].items():
+            price = r['s'] if basis == 'sell' else r['b']
+            if not price > 0:
+                continue
+            items[key] = {'resolved': True, 'priceCny': price, 'marketName': r['n'],
+                          'priceSource': 'tbhindex-lowest-listing' if basis == 'sell' else 'tbhindex-highest-buy',
+                          'quoteUpdatedAt': r['t'], 'rawPrice': r['su'] if basis == 'sell' else r['bu'],
+                          'rawCurrency': 'USD', 'updatedAt': data['updatedAt'],
+                          'buyCny': r['b'], 'sellCny': r['s'], 'volume': r['v']}
+        return json.dumps({'updatedAt': data['updatedAt'], 'replaceCache': True, 'currency': 'CNY',
+                           'priceModel': 'tbhlite-tbhindex-%s' % basis, 'cnyPerUsd': data.get('cnyPerUsd', 0),
+                           'items': items}, ensure_ascii=False, separators=(',', ':'))
+
+
+class TradeState:
+    """游戏说“不能卖”的物品（永久跳过）和“某时间前禁售”的物品，存盘，重启后继续跳过。
+    第一次运行时从原版助手的设置里接过来。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.locked, self.deferred = [], []
+        try:
+            d = json.load(open(TRADE_STATE_PATH, encoding='utf-8'))
+            self.locked, self.deferred = list(d.get('lockedUids') or []), list(d.get('deferredItems') or [])
+        except Exception:
+            for p in (os.path.join(APP_DIR, 'auto_synthesis_config.json'),
+                      os.path.join(os.path.dirname(APP_DIR), 'auto_synthesis_config.json')):
+                try:
+                    old = json.load(open(p, encoding='utf-8'))
+                except Exception:
+                    continue
+                self.locked = [str(u) for u in old.get('tradeShipLockedUids') or []]
+                self.deferred = list(old.get('tradeShipDeferredItems') or [])
+                break
+
+    def snapshot(self):
+        now = time.time() * 1000
+        with self.lock:
+            self.deferred = [r for r in self.deferred if float(r.get('availableAt') or 0) > now]
+            return {'lockedUids': list(self.locked), 'deferredItems': list(self.deferred)}
+
+    def _save(self):
+        try:
+            tmp = TRADE_STATE_PATH + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'lockedUids': self.locked, 'deferredItems': self.deferred}, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, TRADE_STATE_PATH)
+        except Exception:
+            pass
+
+    def clear_locked(self):
+        with self.lock:
+            n = len(self.locked)
+            self.locked = []
+            self._save()
+        return n
+
+    def on_event(self, kind, p):
+        uid = str(p.get('uid') or '')
+        if not uid:
+            return
+        with self.lock:
+            if kind == 'auto_trade_ship_locked':
+                if uid in self.locked:
+                    return
+                self.locked.append(uid)
+            elif kind == 'auto_trade_ship_deferred':
+                self.deferred = [r for r in self.deferred
+                                 if not (str(r.get('uid')) == uid and r.get('accountKey') == p.get('accountKey'))]
+                self.deferred.append({k: p.get(k) for k in ('accountKey', 'uid', 'availableAt', 'itemKey', 'observedAt')})
+            else:
+                return
+            self._save()
+
+
+LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]')
+LOG_KEYWORDS = ('合成', '存仓', '腐蚀', '开箱', '失败', '错误', '不可用', '等待游戏登录')
+SYNTH_PAUSE_RESTART_SECONDS = 600
+# 服务器错误提示：没有确认按钮的（游戏已停住）等 60 秒，有按钮但点了还在的等 120 秒，然后重启游戏
+POPUP_FROZEN_RESTART_SECONDS = 60
+POPUP_ANY_RESTART_SECONDS = 120
+# 有宝箱却这么久一个都没开成，当作游戏卡住
+BOX_STALL_RESTART_SECONDS = 20 * 60
+# 自动重启时，先正常关窗口让游戏自己存档退出；这么久还没退才强制结束
+CLOSE_WAIT_SECONDS = 20
+# 游戏退出后这么久还没看到云存档传完，就提示一次（不重开，继续等）
+SYNC_NOTICE_SECONDS = 120
+SYNC_NOTICES = {  # 没传完的原因，接下来会怎样
+    'failed': ('云存档上传失败', '3 分钟内没恢复，助手会重启 Steam 让它补传；传成功后会自动打开。'),
+    'syncing': ('云存档还在上传', '传完后会自动打开。'),
+    'none': ('没看到 Steam 开始上传云存档', '请看一下 Steam 里这个游戏的云状态，传完后会自动打开。'),
+    'unknown': ('读不到 Steam 的云同步日志', '请在 Steam 里确认云状态正常后，手动打开游戏。'),
+}
+# 上传失败、或一直卡在上传，这么久还没好就重启 Steam：它重新登录后会比对存档，把没传完的补上。
+# 上传中途出错但没掉线时，Steam 自己不会重试，只弹窗等人点（2026-12-15 15:36）
+UPLOAD_RETRY_SECONDS = {'failed': 180, 'syncing': 600}
+UPLOAD_RETRY_MAX = 3
+# 这段时间内最多自动重启几次，超过就停手等人看
+RESTART_WINDOW_SECONDS = 2 * 3600
+RESTART_MAX_IN_WINDOW = 3
+
+
+class Instance:
+    def __init__(self, pid, log, js_source, history, trade_state=None):
+        self.pid = pid
+        self.log = log
+        self.history = history
+        self.trade_state = trade_state
+        self.market_key = None
+        self.last_trade_text = ''
+        self.session = frida.attach(pid)
+        self.detached = False
+        self.session.on('detached', self._on_detached)
+        self.script = self.session.create_script(js_source)
+        self.script.on('message', self._on_message)
+        self.script.set_log_handler(lambda level, text: None)
+        self.script.load()
+        self.api = self.script.exports_sync
+        self.started = False
+        self.next_start_at = 0
+        self.last_repair = time.time()
+        self.synth_paused_since = 0
+        self.attached_at = time.time()
+        self.last_box_ok = 0
+
+    def _on_detached(self, reason, *_):
+        self.detached = True
+        self.log('进程 %d 已断开：%s' % (self.pid, reason))
+
+    def _on_message(self, message, data):
+        if message.get('type') == 'error':
+            self.log('进程 %d 脚本错误：%s' % (self.pid, message.get('description')))
+            return
+        payload = message.get('payload') or {}
+        if not isinstance(payload, dict):
+            return
+        kind = payload.get('type')
+        if kind == 'auto_box_open_result':
+            self.last_box_ok = time.time()
+        if kind in ('auto_box_open_result', 'auto_box_loot_observed'):
+            self.history.record(self.pid, payload)
+            return
+        text = payload.get('text')
+        if text and 'BlockedItem' in text:
+            text = text.replace('商品暂不可出售，已加入助手锁定名单', '游戏拒绝放上交易船（BlockedItem，多半是游戏里锁定了），已记入跳过名单')
+            text = text.replace('Toast_FailTradeInsert_BlockedItem', '物品被锁定（BlockedItem）')
+        if kind in ('auto_trade_ship_locked', 'auto_trade_ship_deferred'):
+            if self.trade_state:
+                self.trade_state.on_event(kind, payload)
+            if text:
+                self.log('[%d] %s' % (self.pid, text))
+            return
+        if kind == 'auto_trade_ship_completed':
+            self.log('[%d] [自动交易船] 已放上交易船：%s，参考价 ¥%.2f（冷却结束后进 Steam 库存）' % (
+                self.pid, payload.get('marketName') or ('物品编号 %s' % payload.get('itemKey')),
+                float(payload.get('priceCny') or 0)))
+            return
+        if kind == 'lite_craft_done':
+            items = getattr(self.history, 'items', {}) or {}
+            names = []
+            for row in payload.get('made') or []:
+                name, _, grade = items.get(str(row.get('itemKey')), [str(row.get('itemKey')), '', ''])
+                grade = row.get('grade') or grade
+                names.append('%s（%s）' % (name, grade) if grade else name)
+            self.log('[%d] [自动制作] 做出：%s' % (self.pid, '、'.join(names) or '（扫描里没看到新物品）'))
+            return
+        if kind == 'auto_synthesis_log' and text and text.startswith('[自动交易船]'):
+            # 交易船每轮都会报一次状态，同一句话不重复刷屏
+            if text != self.last_trade_text:
+                self.last_trade_text = text
+                self.log('[%d] %s' % (self.pid, text))
+            return
+        if kind == 'auto_synthesis_log' and text:
+            if text.startswith(LOG_CHANNELS) or any(k in text for k in LOG_KEYWORDS):
+                self.log('[%d] %s' % (self.pid, text))
+
+    def start(self, cfg):
+        state = self.trade_state.snapshot() if self.trade_state else None
+        result = self.api.start(json.dumps(runtime_config(cfg, state), ensure_ascii=False))
+        self.market_key = None
+        self.started = str(result).startswith('已启动')
+        self.log('[%d] 启动：%s' % (self.pid, result))
+        return self.started
+
+    def stop(self):
+        try:
+            self.api.stop()
+        except Exception:
+            pass
+        self.started = False
+
+    def close(self):
+        try:
+            self.stop()
+            self.script.unload()
+        except Exception:
+            pass
+        try:
+            self.session.detach()
+        except Exception:
+            pass
+
+
+class Controller(threading.Thread):
+    """所有 frida 调用都在这个后台线程里做，界面不卡。"""
+
+    def __init__(self, log, cfg, history, market, trade_state):
+        super().__init__(daemon=True)
+        self.log = log
+        self.cfg = cfg
+        self.history = history
+        self.market = market
+        self.trade_state = trade_state
+        self.trade_view = {}
+        self.trade_view_at = 0
+        self.cmds = queue.Queue()
+        self.instances = {}
+        self.enabled = False
+        self.js_source = open(JS_PATH, encoding='utf-8').read()
+        self.status_snapshot = {}
+        self.failed_pids = {}
+        self.restart_times = []
+        self.restart_pending = None
+        self.restart_gave_up = False
+
+    def run(self):
+        last_scan = 0
+        while True:
+            try:
+                cmd = self.cmds.get(timeout=1.0)
+            except queue.Empty:
+                cmd = None
+            try:
+                if cmd:
+                    self.handle(cmd)
+                now = time.time()
+                if now - last_scan >= 5:
+                    last_scan = now
+                    self.tick(now)
+            except Exception:
+                self.log('后台错误：' + traceback.format_exc().splitlines()[-1])
+
+    def handle(self, cmd):
+        kind, arg = cmd
+        if kind in ('start', 'apply'):
+            self.cfg = arg
+            if kind == 'start':
+                self.enabled = True
+                self.restart_gave_up = False
+            if self.enabled:
+                for inst in self.instances.values():
+                    inst.next_start_at = 0
+                    inst.started = False
+                self.tick(time.time())
+        elif kind == 'stop':
+            self.enabled = False
+            if self.restart_pending:
+                self.restart_pending = None
+                self.log('[自动周期] 已取消等待，助手不会再自动打开游戏。')
+            for inst in self.instances.values():
+                inst.stop()
+            self.log('已停止全部自动任务。')
+        elif kind == 'tradeview':
+            view = {}
+            for pid, inst in self.instances.items():
+                try:
+                    self.push_market(inst)
+                    view[pid] = json.loads(inst.api.litetradeview())
+                except Exception as e:
+                    view[pid] = {'error': str(e)}
+            self.trade_view = view
+            self.trade_view_at = time.time()
+        elif kind == 'refresh_prices':
+            self.market.request(force=True)
+        elif kind == 'quit':
+            for inst in self.instances.values():
+                inst.close()
+            self.instances.clear()
+
+    def steam_running(self):
+        return any(p.name.lower() == 'steam.exe' for p in frida.get_local_device().enumerate_processes())
+
+    def game_pids(self):
+        try:
+            procs = frida.get_local_device().enumerate_processes()
+        except Exception:
+            return set()
+        return {p.pid for p in procs if p.name.lower() == GAME_EXE}
+
+    def tick(self, now):
+        pids = self.game_pids()
+        for pid in list(self.instances):
+            inst = self.instances[pid]
+            if inst.detached or pid not in pids:
+                inst.close()
+                del self.instances[pid]
+        if not self.enabled:
+            self.refresh_status()
+            return
+        closing = self.restart_pending['pid'] if self.restart_pending else None
+        for pid in pids:
+            if pid == closing or pid in self.instances or now < self.failed_pids.get(pid, 0):
+                continue
+            try:
+                self.instances[pid] = Instance(pid, self.log, self.js_source, self.history, self.trade_state)
+                self.log('已连接游戏进程 %d' % pid)
+            except Exception as e:
+                self.failed_pids[pid] = now + 30
+                self.log('连接进程 %d 失败（30 秒后重试）：%s' % (pid, e))
+        for inst in self.instances.values():
+            try:
+                if not inst.started and now >= inst.next_start_at:
+                    inst.next_start_at = now + 15
+                    inst.start(self.cfg)
+                elif inst.started and now - inst.last_repair >= 60:
+                    inst.last_repair = now
+                    inst.api.repairautomation()
+                    if self.cfg.get('autoOpenBoxes'):
+                        inst.api.repairboxpump()
+                self.recover_synthesis(inst, now)
+                self.push_market(inst)
+            except Exception as e:
+                inst.started = False
+                inst.next_start_at = now + 15
+                self.log('[%d] 启动失败：%s' % (inst.pid, e))
+        self.refresh_status()
+        self.watchdog(now)
+
+    def watchdog(self, now):
+        """游戏卡住时自动恢复：服务器错误提示能点确认就点；点不掉、或游戏已经停住、
+        或有宝箱 20 分钟没开成，就关掉游戏，等云存档传完再通过 Steam 打开，重新登录后数据和服务器对齐。"""
+        self.restart_progress(now)
+        if not self.cfg.get('autoRecoverGame', True):
+            return
+        for pid, inst in list(self.instances.items()):
+            if not inst.started:
+                continue
+            reason = None
+            try:
+                pop = json.loads(inst.api.liteserverpopup(True))
+            except Exception:
+                pop = {}
+            if pop.get('active'):
+                age = int(pop.get('ageMs') or 0) // 1000
+                if (not pop.get('visibleButton') and age >= POPUP_FROZEN_RESTART_SECONDS) or age >= POPUP_ANY_RESTART_SECONDS:
+                    reason = '服务器错误提示 %d 秒没关掉（%s）' % (age, pop.get('text') or '读不到文字')
+            snap = self.status_snapshot.get(pid) or {}
+            box = snap.get('box') or {}
+            boxes = int(box.get('boxes') or 0)
+            if not reason and self.cfg.get('autoOpenBoxes') and boxes > 0:
+                cap = snap.get('backpackCapacity') or 0
+                full = cap and (snap.get('backpack') or 0) >= cap
+                idle = now - max(inst.last_box_ok, inst.attached_at)
+                last = str(box.get('last') or '')
+                if (not full and '背包已满' not in last and not last.startswith('box-open-disabled')
+                        and idle >= BOX_STALL_RESTART_SECONDS):
+                    reason = '有 %d 个宝箱，%d 分钟一个都没开成（%s）' % (boxes, idle // 60, box.get('last') or '')
+            if reason:
+                self.restart_game(inst, reason, now)
+
+    def restart_game(self, inst, reason, now):
+        recent = [t for t in self.restart_times if now - t < RESTART_WINDOW_SECONDS]
+        if len(recent) >= RESTART_MAX_IN_WINDOW:
+            if not self.restart_gave_up:
+                self.restart_gave_up = True
+                self.log('[%d] [自动周期] %s。%d 小时内已经自动重启 %d 次还没好，不再重启，请人工看一下游戏。' % (
+                    inst.pid, reason, RESTART_WINDOW_SECONDS // 3600, len(recent)))
+            return
+        self.restart_times = recent + [now]
+        pid = inst.pid
+        self.log('[%d] [自动周期] %s，先关掉游戏，等云存档传完再重新打开。' % (pid, reason))
+        # 日志要从关游戏之前开始看，才不会漏掉退出时的那次上传
+        watch = steam_cloud.CloudWatch(STEAM_APP_ID)
+        old_pids = self.game_pids() | {pid}
+        inst.close()
+        self.instances.pop(pid, None)
+        try:
+            steam_cloud.close_windows(pid)
+        except Exception as e:
+            self.log('[%d] 正常关闭游戏失败：%s' % (pid, e))
+        self.restart_pending = {'pid': pid, 'old_pids': old_pids, 'watch': watch, 'kill_at': now + CLOSE_WAIT_SECONDS,
+                                'exited_at': None, 'noticed': False, 'synced': False, 'launch_at': 0, 'tries': 0,
+                                'state': None, 'state_at': now, 'steam_closing': False, 'steam_tries': 0, 'steam_note': False}
+
+    def restart_progress(self, now):
+        """关游戏 → 等云存档传完 → 通过 Steam 打开。没确认传完就一直不开，免得用旧存档盖掉新的。"""
+        rp = self.restart_pending
+        if not rp:
+            return
+        pids = self.game_pids()
+        if pids - rp['old_pids']:
+            self.log('[自动周期] 游戏已重新打开，登录后助手会自动接上。')
+            self.restart_pending = None
+            return
+        if rp['pid'] in pids:
+            if now >= rp['kill_at']:
+                self.kill_game(rp['pid'])
+            return
+        if not rp['synced']:
+            if rp['exited_at'] is None:
+                rp['exited_at'] = now
+                self.log('[自动周期] 游戏已退出，正在等 Steam 传完云存档。')
+            state = rp['watch'].state()
+            if state != 'ok':
+                if not rp['noticed'] and (state in ('failed', 'unknown') or now - rp['exited_at'] >= SYNC_NOTICE_SECONDS):
+                    rp['noticed'] = True
+                    self.log('[自动周期] %s，所以没有重开游戏。%s' % SYNC_NOTICES[state])
+                self.retry_upload(rp, state, now)
+                return
+            rp['synced'] = True
+            self.log('[自动周期] 云存档已传完。')
+        if now < rp['launch_at']:
+            return
+        if rp['tries'] >= 3:
+            self.log('[自动周期] 通过 Steam 打开游戏 3 次都没起来，请手动打开游戏。')
+            self.restart_pending = None
+            return
+        rp['tries'] += 1
+        rp['launch_at'] = now + 180
+        try:
+            os.startfile('steam://rungameid/' + STEAM_APP_ID)
+            self.log('[自动周期] 通过 Steam 打开游戏（第 %d 次）。' % rp['tries'])
+        except Exception as e:
+            self.log('[自动周期] 通过 Steam 打开游戏失败：%s' % e)
+
+    def retry_upload(self, rp, state, now):
+        """云存档没传成又没自己恢复时，正常重启 Steam 让它补传。不强杀 Steam，有别的游戏在跑就不动。"""
+        try:
+            if rp['steam_closing']:
+                if not self.steam_running():
+                    rp['steam_closing'] = False
+                    rp['state_at'] = now
+                    steam_cloud.run_steam('-silent')
+                    self.log('[自动周期] 已重新打开 Steam，等它登录后补传云存档。')
+                return
+            if state != rp['state']:
+                rp['state'], rp['state_at'] = state, now
+            wait = UPLOAD_RETRY_SECONDS.get(state)
+            if wait is None or now - rp['state_at'] < wait:
+                return
+            if rp['steam_tries'] >= UPLOAD_RETRY_MAX:
+                if rp['steam_tries'] == UPLOAD_RETRY_MAX:
+                    rp['steam_tries'] += 1
+                    self.log('[自动周期] 重启 Steam %d 次云存档还是没传完，请检查网络或在 Steam 里点重试；传完后会自动打开游戏。' % UPLOAD_RETRY_MAX)
+                return
+            if steam_cloud.running_app() not in (0, int(STEAM_APP_ID)):
+                if not rp['steam_note']:
+                    rp['steam_note'] = True
+                    self.log('[自动周期] 有别的 Steam 游戏在运行，先不重启 Steam；它退出后再补传。')
+                return
+            rp['steam_tries'] += 1
+            rp['state_at'] = now
+            self.log('[自动周期] 云存档一直没传成，重启 Steam 让它补传（第 %d 次）。' % rp['steam_tries'])
+            if self.steam_running():
+                steam_cloud.run_steam('-shutdown')
+            rp['steam_closing'] = True   # 下一轮看到 Steam 退干净了再打开
+        except Exception as e:
+            self.log('[自动周期] 重启 Steam 失败：%s' % e)
+
+    def kill_game(self, pid):
+        self.log('[%d] [自动周期] 游戏没有自己退出，强制结束。' % pid)
+        try:
+            subprocess.run(['taskkill', '/PID', str(pid), '/F'], capture_output=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000), check=False)
+        except Exception as e:
+            self.log('[%d] 结束游戏进程失败：%s' % (pid, e))
+
+    def push_market(self, inst):
+        """价格有更新、或者换了价格依据，就把数据推给游戏内脚本。交易船开着、或要保护能卖的物品时才去网上取价格。"""
+        if needs_prices(self.cfg) and self.enabled:
+            self.market.request()
+        if not inst.started:
+            return
+        basis = self.cfg.get('tradePriceBasis', 'sell')
+        key = (self.market.version, basis)
+        if not self.market.version or inst.market_key == key:
+            return
+        payload = self.market.payload(basis)
+        if not payload:
+            return
+        res = json.loads(inst.api.litesetmarket(payload))
+        inst.market_key = key
+        if needs_prices(self.cfg):
+            self.log('[%d] [自动交易船] 价格已同步：%s 种物品有%s；符合上船条件、合成和腐蚀不碰的有 %s 种。' % (
+                inst.pid, res.get('itemCount', 0), dict(PRICE_BASIS).get(basis, ''), res.get('protectedKeys', 0)))
+
+    def recover_synthesis(self, inst, now):
+        """合成出错时游戏内脚本会停掉合成防止重复提交。等 10 分钟、队列空了再重启一次，
+        这时上一批要么已经被游戏确认、要么确实没提交，不会重复。"""
+        if not inst.started or not self.cfg.get('mainEnabled'):
+            inst.synth_paused_since = 0
+            return
+        snap = self.status_snapshot.get(inst.pid) or {}
+        syn = snap.get('synthesis') or {}
+        if syn.get('enabled') and syn.get('mode') == 'native':
+            inst.synth_paused_since = 0
+            return
+        if not syn:
+            return
+        if not inst.synth_paused_since:
+            inst.synth_paused_since = now
+            self.log('[%d] 合成已暂停：%s；%d 分钟后自动重试。' % (
+                inst.pid, syn.get('paused') or syn.get('last') or '未知原因', SYNTH_PAUSE_RESTART_SECONDS // 60))
+            return
+        if now - inst.synth_paused_since >= SYNTH_PAUSE_RESTART_SECONDS and not snap.get('queue'):
+            inst.synth_paused_since = 0
+            self.log('[%d] 重新启动自动任务以恢复合成。' % inst.pid)
+            inst.start(self.cfg)
+
+    def refresh_status(self):
+        snap = {}
+        for pid, inst in self.instances.items():
+            try:
+                snap[pid] = json.loads(inst.api.litestatus())
+            except Exception as e:
+                snap[pid] = {'error': str(e)}
+        self.status_snapshot = snap
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry('860x960')
+        ico = os.path.join(RES_DIR, 'app.ico')
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+        self.cfg = load_config()
+        self.logger = Logger()
+        self.history = History(self.logger)
+        self.vars = {}
+        self.market = MarketService(self.logger)
+        self.market.start()
+        self.trade_state = TradeState()
+        self.build()
+        self.ctl = Controller(self.logger, self.cfg, self.history, self.market, self.trade_state)
+        self.ctl.start()
+        self.logger('掉落记录：' + self.history.path)
+        if self.cfg.get('autoStart'):
+            self.on_start()
+        for key, v in self.vars.items():
+            if key in ('autoCorrosion', 'mainEnabled') or key.startswith(('rule_', 'cat_')):
+                v.trace_add('write', lambda *a: self.update_synth_hint())
+        for box in list(self.grade_boxes.values()) + list(self.synth_grade_boxes.values()):
+            box.bind('<<ComboboxSelected>>', lambda e: self.update_synth_hint())
+        self.update_synth_hint()
+        self.protocol('WM_DELETE_WINDOW', self.on_close)
+        self.after(300, self.pump)
+
+    # ---------- 界面 ----------
+    def var(self, key, kind, value):
+        v = {'bool': tk.BooleanVar, 'int': tk.IntVar, 'float': tk.DoubleVar}[kind](value=value)
+        self.vars[key] = v
+        return v
+
+    def spin(self, parent, key, lo, hi, width=6):
+        return ttk.Spinbox(parent, from_=lo, to=hi, width=width, textvariable=self.var(key, 'int', self.cfg[key]))
+
+    def fspin(self, parent, key, lo, hi, width=7):
+        return ttk.Spinbox(parent, from_=lo, to=hi, increment=0.1, format='%.2f', width=width,
+                           textvariable=self.var(key, 'float', float(self.cfg[key])))
+
+    def check(self, parent, key, text):
+        return ttk.Checkbutton(parent, text=text, variable=self.var(key, 'bool', self.cfg[key]))
+
+    def build(self):
+        pad = {'padx': 6, 'pady': 3}
+        top = ttk.Frame(self)
+        top.pack(fill='x', **pad)
+        ttk.Button(top, text='开始', command=self.on_start).pack(side='left')
+        ttk.Button(top, text='停止', command=self.on_stop).pack(side='left', padx=6)
+        ttk.Button(top, text='保存并应用设置', command=self.on_apply).pack(side='left')
+        self.check(top, 'autoStart', '打开就自动开始').pack(side='left', padx=12)
+        self.state_label = ttk.Label(top, text='未开始')
+        self.state_label.pack(side='right')
+
+        nb = ttk.Notebook(self)
+        nb.pack(fill='both', expand=True, **pad)
+        main = ttk.Frame(nb)
+        stats = ttk.Frame(nb)
+        trade = ttk.Frame(nb)
+        nb.add(main, text='设置与状态')
+        nb.add(stats, text='掉落统计')
+        nb.add(trade, text='交易船')
+        self.nb = nb
+        nb.bind('<<NotebookTabChanged>>', self.on_tab)
+        self.build_main(main, pad)
+        self.build_stats(stats, pad)
+        self.build_trade(trade, pad)
+
+    def on_tab(self, _event=None):
+        i = self.nb.index('current')
+        if i == 1:
+            self.refresh_stats()
+        elif i == 2:
+            self.refresh_trade_view()
+
+    def build_main(self, root, pad):
+        syn = ttk.LabelFrame(root, text='自动合成（9 件同品级合 1 件）')
+        syn.pack(fill='x', **pad)
+        self.check(syn, 'mainEnabled', '启用').grid(row=0, column=0, sticky='w', **pad)
+        self.check(syn, 'sameLevelSynthesis', '只拿同一物品等级（Lv）的凑 9 件').grid(row=0, column=1, columnspan=2, sticky='w', **pad)
+        self.synth_grade_boxes = {}
+        for i, (key, name) in enumerate(SYNTH_CATEGORIES):
+            ttk.Checkbutton(syn, text=name + ' 最高合到', variable=self.var(
+                'cat_' + key, 'bool', bool(self.cfg['categories'].get(key, True)))).grid(row=1, column=i * 2, sticky='w', **pad)
+            box = ttk.Combobox(syn, values=GRADES[:9], state='readonly', width=6)
+            box.current(max(0, min(8, int(self.cfg['maxGrades'].get(key, 8)))))
+            box.grid(row=1, column=i * 2 + 1, sticky='w', **pad)
+            self.synth_grade_boxes[key] = box
+        self.check(syn, 'synthSkipInscription', '铭刻材料（各品级铭文卷轴）不参与合成').grid(
+            row=2, column=0, columnspan=6, sticky='w', **pad)
+        self.synth_hint = ttk.Label(syn, text='', foreground='#a05a00', wraplength=760)
+        self.synth_hint.grid(row=3, column=0, columnspan=6, sticky='w', **pad)
+
+        dep = ttk.LabelFrame(root, text='自动存仓')
+        dep.pack(fill='x', **pad)
+        self.check(dep, 'autoDepositUnsynthable', '启用').grid(row=0, column=0, sticky='w', **pad)
+        self.check(dep, 'autoDepositAllItems', '背包全部物品都存（不勾只存不能合成的）').grid(row=0, column=1, columnspan=3, sticky='w', **pad)
+        ttk.Label(dep, text='每隔（分钟）').grid(row=1, column=0, sticky='e', **pad)
+        self.spin(dep, 'autoDepositIntervalMinutes', 1, 1440).grid(row=1, column=1, sticky='w', **pad)
+        ttk.Label(dep, text='背包满了会立即存，不等间隔。').grid(row=1, column=2, columnspan=2, sticky='w', **pad)
+        self.check(dep, 'materialStashFirst', '材料先放材料箱（同游戏里材料箱页的“仓库 < 背包”，需勾“全部物品都存”）').grid(
+            row=2, column=0, columnspan=4, sticky='w', **pad)
+
+        cor = ttk.LabelFrame(root, text='自动腐蚀')
+        cor.pack(fill='x', **pad)
+        self.check(cor, 'autoCorrosion', '启用').grid(row=0, column=0, sticky='w', **pad)
+        self.check(cor, 'corrosionIncludeStash', '仓库里的也腐蚀（默认只腐蚀背包）').grid(row=0, column=1, columnspan=3, sticky='w', **pad)
+        self.grade_boxes = {}
+        rules = self.cfg['corrosionCategoryRules']
+        for i, (key, name) in enumerate(CATEGORIES):
+            r, c = 1 + i // 2, (i % 2) * 2
+            rule = rules.get(key, {})
+            ttk.Checkbutton(cor, text=name + ' 从普通腐蚀到', variable=self.var('rule_' + key, 'bool', bool(rule.get('enabled')))).grid(row=r, column=c, sticky='w', **pad)
+            box = ttk.Combobox(cor, values=GRADES, state='readonly', width=6)
+            box.current(max(0, min(9, int(rule.get('maxGrade', 4)))))
+            box.grid(row=r, column=c + 1, sticky='w', **pad)
+            self.grade_boxes[key] = box
+        ttk.Label(cor, text='仓库占用达到（%）').grid(row=3, column=0, sticky='e', **pad)
+        self.spin(cor, 'corrosionWarehouseThresholdPercent', 1, 100).grid(row=3, column=1, sticky='w', **pad)
+        ttk.Label(cor, text='或污染度低于').grid(row=3, column=2, sticky='e', **pad)
+        self.spin(cor, 'corrosionPollutionThreshold', 0, 100000, 8).grid(row=3, column=3, sticky='w', **pad)
+        ttk.Label(cor, text='检查间隔（分钟）').grid(row=4, column=0, sticky='e', **pad)
+        self.spin(cor, 'corrosionMinimumIntervalMinutes', 1, 1440).grid(row=4, column=1, sticky='w', **pad)
+        prot = ttk.Frame(cor)
+        prot.grid(row=5, column=0, columnspan=4, sticky='w', **pad)
+        ttk.Label(prot, text='保护（不腐蚀）：').pack(side='left')
+        for key, name in [('corrosionProtectSoulstones', '灵魂石'), ('corrosionProtectOfferingMaterials', '供奉材料'),
+                          ('corrosionProtectJackTickets', '杰克入场券'), ('corrosionProtectRelics', '圣物'),
+                          ('corrosionExcludeOfferingCoins', '供奉硬币')]:
+            self.check(prot, key, name).pack(side='left', padx=4)
+        craft = ttk.Frame(cor)
+        craft.grid(row=6, column=0, columnspan=4, sticky='w', **pad)
+        self.check(craft, 'autoCraft', '矿石、锭先在魔方做成装备再腐蚀（这些材料不合成、不进材料箱，耗金币），品级到').pack(side='left')
+        self.craft_grade_box = ttk.Combobox(craft, values=GRADES[:3], state='readonly', width=6)
+        self.craft_grade_box.current(max(0, min(2, int(self.cfg.get('craftMaxGrade', 2)))))
+        self.craft_grade_box.pack(side='left', padx=4)
+
+        row = ttk.Frame(root)
+        row.pack(fill='x')
+        box = ttk.LabelFrame(row, text='自动开箱')
+        box.pack(side='left', fill='both', expand=True, **pad)
+        self.check(box, 'autoOpenBoxes', '启用（开出的东西记进掉落统计）').grid(row=0, column=0, columnspan=2, sticky='w', **pad)
+        ttk.Label(box, text='检测间隔（秒，15–60）').grid(row=1, column=0, sticky='e', **pad)
+        self.spin(box, 'boxScanIntervalSeconds', 15, 60).grid(row=1, column=1, sticky='w', **pad)
+        ttk.Label(box, text='背包满时暂停，存仓腾出空位后继续。').grid(row=2, column=0, columnspan=2, sticky='w', **pad)
+        self.check(box, 'autoRecoverGame', '游戏卡住自动恢复（服务器报错弹窗点不掉、\n或有箱子 20 分钟开不掉时，\n关掉游戏，等云存档传完再打开）').grid(
+            row=3, column=0, columnspan=2, sticky='w', **pad)
+
+        mp = ttk.LabelFrame(row, text='自动地图')
+        mp.pack(side='left', fill='both', expand=True, **pad)
+        self.check(mp, 'autoPlagueMapEnabled', '启用').grid(row=0, column=0, sticky='w', **pad)
+        self.check(mp, 'mapByPollution', '按污染度切换（不勾就一直待在瘟疫）').grid(row=0, column=1, columnspan=6, sticky='w', **pad)
+        ttk.Label(mp, text='污染度达到').grid(row=1, column=0, sticky='e', **pad)
+        self.spin(mp, 'mapPollutionEnter', 0, 100000, 6).grid(row=1, column=1, sticky='w', **pad)
+        ttk.Label(mp, text='去瘟疫').grid(row=1, column=2, sticky='w', **pad)
+        self.diff_box = ttk.Combobox(mp, values=PLAGUE_DIFFICULTIES, state='readonly', width=5)
+        self.diff_box.current(max(1, min(3, int(self.cfg['autoPlagueDifficulty']))) - 1)
+        self.diff_box.grid(row=1, column=3, sticky='w', **pad)
+        ttk.Label(mp, text='第').grid(row=1, column=4, sticky='e')
+        self.spin(mp, 'autoPlagueStageNo', 1, 20, 3).grid(row=1, column=5, sticky='w')
+        ttk.Label(mp, text='层').grid(row=1, column=6, sticky='w', **pad)
+        ttk.Label(mp, text='降到低于').grid(row=2, column=0, sticky='e', **pad)
+        self.spin(mp, 'mapPollutionLeave', 0, 100000, 6).grid(row=2, column=1, sticky='w', **pad)
+        ttk.Label(mp, text='回普通图').grid(row=2, column=2, sticky='w', **pad)
+        self.normal_diff_box = ttk.Combobox(mp, values=STAGE_DIFFICULTIES, state='readonly', width=5)
+        self.normal_diff_box.current(max(0, min(3, int(self.cfg['normalDifficulty']))))
+        self.normal_diff_box.grid(row=2, column=3, sticky='w', **pad)
+        self.spin(mp, 'normalAct', 1, 3, 3).grid(row=2, column=4, sticky='e')
+        ttk.Label(mp, text='-').grid(row=2, column=5, sticky='w')
+        self.spin(mp, 'normalStage', 1, 9, 3).grid(row=2, column=6, sticky='w', **pad)
+        ttk.Label(mp, text='两数之间保持当前去向，免得来回切；3-10 是 Boss 关不能选。', foreground='#666').grid(
+            row=3, column=0, columnspan=7, sticky='w', **pad)
+        ttk.Label(mp, text='瘟疫检查间隔（分钟）').grid(row=4, column=0, columnspan=2, sticky='e', **pad)
+        self.spin(mp, 'autoPlagueCheckIntervalMinutes', 1, 1440, 4).grid(row=4, column=2, sticky='w', **pad)
+        ttk.Label(mp, text='两次切图至少隔（秒）').grid(row=4, column=3, columnspan=3, sticky='e', **pad)
+        self.spin(mp, 'mapSwitchMinimumIntervalSeconds', 2, 3600, 4).grid(row=4, column=6, sticky='w', **pad)
+
+        st = ttk.LabelFrame(root, text='账号状态')
+        st.pack(fill='x', **pad)
+        self.status_text = tk.Text(st, height=7, wrap='word', state='disabled')
+        self.status_text.pack(fill='x', padx=4, pady=4)
+
+        lf = ttk.LabelFrame(root, text='日志')
+        lf.pack(fill='both', expand=True, **pad)
+        self.log_text = tk.Text(lf, wrap='word', state='disabled', height=8)
+        sb = ttk.Scrollbar(lf, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.log_text.pack(fill='both', expand=True)
+
+    def tree(self, parent, cols, widths, height):
+        t = ttk.Treeview(parent, columns=cols, show='headings', height=height)
+        for c, w in zip(cols, widths):
+            t.heading(c, text=c)
+            t.column(c, width=w, anchor='center')
+        return t
+
+    def build_stats(self, root, pad):
+        bar = ttk.Frame(root)
+        bar.pack(fill='x', **pad)
+        ttk.Button(bar, text='刷新', command=self.refresh_stats).pack(side='left')
+        self.stats_note = ttk.Label(bar, text='')
+        self.stats_note.pack(side='left', padx=10)
+        ttk.Label(root, text='品质概率：各品质件数 ÷ 装备和材料掉落总件数（灵魂石单列）。这是你自己的样本，不是官方掉率，样本越多越准。').pack(anchor='w', **pad)
+        self.grade_tree = self.tree(root, ('品质', '近24小时', '占比', '全部', '占比 '), (90, 90, 90, 90, 90), 11)
+        self.grade_tree.pack(fill='x', **pad)
+        mid = ttk.Frame(root)
+        mid.pack(fill='x')
+        left, right = ttk.Frame(mid), ttk.Frame(mid)
+        left.pack(side='left', fill='both', expand=True)
+        right.pack(side='left', fill='both', expand=True)
+        ttk.Label(left, text='助手开的宝箱数量').pack(anchor='w', **pad)
+        self.box_tree = self.tree(left, ('宝箱', '近24小时', '全部'), (130, 80, 80), 5)
+        self.box_tree.pack(fill='x', **pad)
+        ttk.Label(right, text='灵魂石（占全部掉落件数）').pack(anchor='w', **pad)
+        self.stone_tree = self.tree(right, ('灵魂石', '近24小时', '全部', '占比'), (130, 70, 60, 70), 5)
+        self.stone_tree.pack(fill='x', **pad)
+        ttk.Label(root, text='珍品记录（超凡及以上，同物品合并）').pack(anchor='w', **pad)
+        self.rare_tree = self.tree(root, ('物品', '品质', '数量', '最近掉落', '地图'), (180, 70, 60, 150, 200), 10)
+        self.rare_tree.pack(fill='both', expand=True, **pad)
+
+    def build_trade(self, root, pad):
+        f = ttk.LabelFrame(root, text='自动交易船（物品放进游戏的交易船，冷却结束后进 Steam 库存，之后自己去市场卖）')
+        f.pack(fill='x', **pad)
+        self.check(f, 'autoTradeShip', '启用').grid(row=0, column=0, sticky='w', **pad)
+        ttk.Label(f, text='每隔（分钟）检查一次').grid(row=0, column=1, sticky='e', **pad)
+        self.spin(f, 'autoTradeShipIntervalMinutes', 1, 1440, 5).grid(row=0, column=2, sticky='w', **pad)
+        ttk.Label(f, text='一次放一件，价高的先放。').grid(row=0, column=3, columnspan=3, sticky='w', **pad)
+        ttk.Label(f, text='价格按').grid(row=1, column=0, sticky='e', **pad)
+        self.basis_box = ttk.Combobox(f, values=[n for _, n in PRICE_BASIS], state='readonly', width=10)
+        self.basis_box.current(0 if self.cfg.get('tradePriceBasis') != 'buy' else 1)
+        self.basis_box.grid(row=1, column=1, sticky='w', **pad)
+        ttk.Label(f, text='不低于（元）').grid(row=1, column=2, sticky='e', **pad)
+        self.fspin(f, 'autoTradeShipMinPriceCny', 0, 100000).grid(row=1, column=3, sticky='w', **pad)
+        self.check(f, 'tradeRequireBuyOrder', '必须有人求购').grid(row=2, column=0, sticky='w', **pad)
+        ttk.Label(f, text='最高求购价至少（元）').grid(row=2, column=1, sticky='e', **pad)
+        self.fspin(f, 'tradeMinBuyCny', 0, 100000).grid(row=2, column=2, sticky='w', **pad)
+        ttk.Label(f, text='近 24 小时成交至少（件）').grid(row=2, column=3, sticky='e', **pad)
+        self.spin(f, 'tradeMinVolume', 0, 1000000, 7).grid(row=2, column=4, sticky='w', **pad)
+        self.check(f, 'tradeProtectQualified', '符合条件的物品不合成、不腐蚀\n（不启用交易船也有效）').grid(row=3, column=0, columnspan=2, sticky='w', **pad)
+        self.check(f, 'tradeKeepSoulstones', '灵魂石不上船（进瘟疫要用）').grid(row=3, column=2, columnspan=3, sticky='w', **pad)
+        ttk.Label(f, foreground='#666', wraplength=800, text=(
+            '价格来源：TBH Index 汇总的 Steam 市场数据（最低在售价、最高求购价、24 小时成交量），'
+            '按网站同一套规则换成人民币，每小时刷新。“有人求购”指 Steam 上这件东西当前有买单；'
+            '买单数量（几千份那种）TBH Index 不提供，Steam 自己的接口查多了会被限流，所以这里不看数量。')).grid(
+            row=4, column=0, columnspan=6, sticky='w', **pad)
+
+        bar = ttk.Frame(root)
+        bar.pack(fill='x', **pad)
+        ttk.Button(bar, text='刷新价格', command=lambda: self.ctl.cmds.put(('refresh_prices', None))).pack(side='left')
+        ttk.Button(bar, text='刷新列表', command=self.refresh_trade_view).pack(side='left', padx=6)
+        ttk.Button(bar, text='清空“游戏拒绝”名单', command=self.on_clear_locked).pack(side='left')
+        self.trade_note = ttk.Label(bar, text='')
+        self.trade_note.pack(side='left', padx=8)
+        ttk.Label(root, text='手上可交易的物品（来自游戏最近一次扫描；“判断”是按上面的条件，点“保存并应用设置”后生效）').pack(anchor='w', **pad)
+        self.trade_tree = self.tree(root, ('物品', '品级', '数量', '位置', '在售价', '求购价', '24h成交', '判断'),
+                                    (210, 60, 50, 120, 70, 70, 70, 120), 18)
+        self.trade_tree.column('物品', anchor='w')
+        self.trade_tree.pack(fill='both', expand=True, **pad)
+
+    def on_clear_locked(self):
+        """在游戏里解锁了物品后用：清掉被游戏拒绝过的记录，下一轮会重新尝试。"""
+        n = self.trade_state.clear_locked()
+        self.ctl.cmds.put(('apply', self.collect()))
+        self.logger('[交易船] 已清空“游戏拒绝上船”名单（%d 件），下一轮会重新尝试。' % n)
+        self.after(1500, self.refresh_trade_view)
+
+    def refresh_trade_view(self):
+        self.ctl.cmds.put(('tradeview', None))
+        self.after(1200, self.render_trade_view)
+
+    def render_trade_view(self):
+        t = self.trade_tree
+        t.delete(*t.get_children())
+        items = self.history.items if hasattr(self.history, 'items') else {}
+        rows, notes = [], []
+        for pid, v in sorted(self.ctl.trade_view.items()):
+            if 'error' in v:
+                notes.append('进程 %d：%s' % (pid, v['error']))
+                continue
+            notes.append('进程 %d：已放 %s 件%s' % (pid, v.get('count', 0), '，' + v['last'] if v.get('last') else ''))
+            for r in v.get('rows') or []:
+                rows.append(r)
+        def sort_key(r):
+            return (0 if not r.get('reason') and r.get('ready') else 1, -float(r.get('priceCny') or 0))
+        for r in sorted(rows, key=sort_key):
+            info = items.get(str(r['itemKey'])) or [str(r['itemKey']), '', '']
+            verdict = r.get('reason') or ('可以上船' if r.get('ready') else (r.get('note') or '暂不可用'))
+            if not r.get('reason') and r.get('note') and r.get('ready'):
+                verdict = '可以上船（部分%s）' % r['note']
+            money = lambda x: ('¥%.2f' % x) if x else '-'
+            t.insert('', 'end', values=(
+                info[0], info[2] or info[1], r.get('count', 0),
+                '、'.join('%s %s' % (k, n) for k, n in (r.get('sources') or {}).items()),
+                money(r.get('sellCny') or 0), money(r.get('buyCny') or 0), r.get('volume', 0), verdict))
+        if not self.ctl.trade_view:
+            notes.append('没连上游戏，或者还没点“开始”。')
+        self.trade_note.configure(text=self.market.status + '｜' + '；'.join(notes))
+
+    def refresh_stats(self):
+        try:
+            grade, boxes, rare, stones, drops = self.history.stats()
+        except Exception as e:
+            self.stats_note.configure(text='读取失败：%s' % e)
+            return
+        for t in (self.grade_tree, self.box_tree, self.rare_tree, self.stone_tree):
+            t.delete(*t.get_children())
+        day_total = sum(grade['day'].values())
+        all_total = sum(grade['all'].values())
+        names = GRADES + sorted(set(grade['all']) - set(GRADES))
+        for g in names:
+            d, a = grade['day'].get(g, 0), grade['all'].get(g, 0)
+            if not a:
+                continue
+            self.grade_tree.insert('', 'end', values=(
+                g, d, '%.2f%%' % (d * 100.0 / day_total) if day_total else '-',
+                a, '%.2f%%' % (a * 100.0 / all_total) if all_total else '-'))
+        self.grade_tree.insert('', 'end', values=('合计', day_total, '', all_total, ''))
+        for name in sorted(boxes['all'], key=lambda n: -boxes['all'][n]):
+            self.box_tree.insert('', 'end', values=(name, boxes['day'].get(name, 0), boxes['all'][name]))
+        for name in sorted(stones['all'], key=lambda n: -stones['all'][n]):
+            a = stones['all'][name]
+            self.stone_tree.insert('', 'end', values=(
+                name, stones['day'].get(name, 0), a, '%.2f%%' % (a * 100.0 / drops['all']) if drops['all'] else '-'))
+        for r in rare[:200]:
+            self.rare_tree.insert('', 'end', values=(
+                r['name'], r['grade'], r['count'],
+                time.strftime('%m-%d %H:%M', time.localtime(r['at'] / 1000.0)), r['map']))
+        self.stats_note.configure(text='记录文件：%s　刷新于 %s' % (self.history.path, time.strftime('%H:%M:%S')))
+
+    def collect(self):
+        cfg = dict(self.cfg)
+        for key, v in self.vars.items():
+            if key.startswith(('rule_', 'cat_')):
+                continue
+            try:
+                cfg[key] = v.get()
+            except tk.TclError:
+                pass
+        cfg['corrosionCategoryRules'] = {
+            key: {'enabled': bool(self.vars['rule_' + key].get()), 'maxGrade': self.grade_boxes[key].current()}
+            for key, _ in CATEGORIES}
+        cfg['autoPlagueDifficulty'] = self.diff_box.current() + 1
+        cfg['normalDifficulty'] = self.normal_diff_box.current()
+        cfg['normalStage'] = max(1, min(9, int(cfg.get('normalStage', 9))))
+        cfg['normalAct'] = max(1, min(3, int(cfg.get('normalAct', 3))))
+        cfg['categories'] = {key: bool(self.vars['cat_' + key].get()) for key, _ in SYNTH_CATEGORIES}
+        cfg['maxGrades'] = {key: self.synth_grade_boxes[key].current() for key, _ in SYNTH_CATEGORIES}
+        cfg['craftMaxGrade'] = max(0, self.craft_grade_box.current())
+        cfg['tradePriceBasis'] = PRICE_BASIS[max(0, self.basis_box.current())][0]
+        for key in ('autoTradeShipMinPriceCny', 'tradeMinBuyCny'):
+            cfg[key] = round(max(0.0, float(cfg.get(key) or 0)), 2)
+        self.cfg = cfg
+        save_config(cfg)
+        return cfg
+
+    def update_synth_hint(self):
+        """腐蚀开着的类别，合成只做高于腐蚀上限的品级，在界面上写明分界。"""
+        try:
+            corrosion_on = self.vars['autoCorrosion'].get()
+            synth_on = self.vars['mainEnabled'].get()
+        except (KeyError, tk.TclError):
+            return
+        parts = []
+        for key, name in SYNTH_CATEGORIES:
+            cor = corrosion_on and self.vars['rule_' + key].get()
+            cor_hi = self.grade_boxes[key].current() if cor else -1
+            syn = synth_on and self.vars['cat_' + key].get()
+            syn_hi = self.synth_grade_boxes[key].current()
+            text = name + '：'
+            text += ('腐蚀 %s–%s' % (GRADES[0], GRADES[cor_hi])) if cor else '不腐蚀'
+            if syn and cor_hi + 1 <= syn_hi:
+                text += '，合成 %s–%s' % (GRADES[cor_hi + 1], GRADES[syn_hi])
+            else:
+                text += '，不合成'
+            parts.append(text)
+        self.synth_hint.configure(text='分界（腐蚀优先，剩下的才合成）：' + '；'.join(parts))
+
+    # ---------- 动作 ----------
+    def on_start(self):
+        cfg = self.collect()
+        self.update_synth_hint()
+        self.ctl.cmds.put(('start', cfg))
+        on = lambda k: '开' if cfg.get(k) else '关'
+        if cfg.get('autoPlagueMapEnabled') and cfg.get('mapByPollution'):
+            self.logger('自动地图：污染度 ≥ %s 去瘟疫%s %s 层，< %s 回 %s %s-%s' % (
+                cfg['mapPollutionEnter'], PLAGUE_DIFFICULTIES[cfg['autoPlagueDifficulty'] - 1], cfg['autoPlagueStageNo'],
+                cfg['mapPollutionLeave'], STAGE_DIFFICULTIES[cfg['normalDifficulty']], cfg['normalAct'], cfg['normalStage']))
+        self.logger('开始：合成=%s，存仓=%s，腐蚀=%s，开箱=%s，自动地图=%s，交易船=%s，卡住自动恢复=%s' % (
+            on('mainEnabled'), on('autoDepositUnsynthable'), on('autoCorrosion'), on('autoOpenBoxes'),
+            on('autoPlagueMapEnabled'), on('autoTradeShip'), on('autoRecoverGame')))
+        if needs_prices(cfg):
+            cond = ['%s ≥ ¥%.2f' % (dict(PRICE_BASIS)[cfg['tradePriceBasis']], cfg['autoTradeShipMinPriceCny'])]
+            if cfg.get('tradeRequireBuyOrder'):
+                cond.append('有人求购')
+            if cfg.get('tradeMinBuyCny'):
+                cond.append('求购价 ≥ ¥%.2f' % cfg['tradeMinBuyCny'])
+            if cfg.get('tradeMinVolume'):
+                cond.append('24 小时成交 ≥ %s 件' % cfg['tradeMinVolume'])
+            if cfg.get('tradeKeepSoulstones'):
+                cond.append('灵魂石不上船')
+            self.logger(('交易船条件：' if cfg.get('autoTradeShip') else '交易船关着，但符合这些条件的物品照样不合成、不腐蚀：') +
+                        '，'.join(cond) + ('' if cfg.get('tradeProtectQualified', True) else '（没开保护，照常合成、腐蚀）'))
+        if cfg.get('autoCraft'):
+            self.logger('制作：%s及以下的矿石、锭先做成装备再腐蚀（这些材料不合成、不进材料箱）' % GRADES[cfg['craftMaxGrade']])
+
+    def on_stop(self):
+        self.ctl.cmds.put(('stop', None))
+
+    def on_apply(self):
+        self.ctl.cmds.put(('apply', self.collect()))
+        self.update_synth_hint()
+        self.logger('设置已保存。')
+
+    def on_close(self):
+        try:
+            self.collect()
+        except Exception:
+            pass
+        self.ctl.cmds.put(('quit', None))
+        self.after(800, self.destroy)
+
+    def pump(self):
+        lines = []
+        try:
+            while len(lines) < 200:
+                lines.append(self.logger.q.get_nowait())
+        except queue.Empty:
+            pass
+        if lines:
+            self.log_text.configure(state='normal')
+            self.log_text.insert('end', '\n'.join(lines) + '\n')
+            total = int(self.log_text.index('end-1c').split('.')[0])
+            if total > 800:
+                self.log_text.delete('1.0', '%d.0' % (total - 800))
+            self.log_text.see('end')
+            self.log_text.configure(state='disabled')
+        self.render_status()
+        self.after(500, self.pump)
+
+    def render_status(self):
+        rows = []
+        for pid, s in sorted(self.ctl.status_snapshot.items()):
+            if 'error' in s:
+                rows.append('进程 %d：%s' % (pid, s['error']))
+                continue
+            acc = (s.get('account') or {}).get('displayName') or ''
+            dep, cor = s.get('deposit') or {}, s.get('corrosion') or {}
+            box, plague, syn = s.get('box') or {}, s.get('plague') or {}, s.get('synthesis') or {}
+            trade = s.get('trade') or {}
+            craft = s.get('craft') or {}
+            rows.append('进程 %d %s｜%s｜背包 %s/%s，仓库 %s 格｜合成 %s 次，存仓 %s 次，腐蚀 %s 次' % (
+                pid, acc, '运行中' if s.get('running') else '未运行',
+                s.get('backpack', '?'), s.get('backpackCapacity', '?'), s.get('stash', '?'),
+                syn.get('count', 0), dep.get('count', 0), cor.get('count', 0)) +
+                ('，交易船 %s 件' % trade.get('count', 0) if trade.get('enabled') else '') +
+                ('，制作 %s 件' % craft.get('count', 0) if craft.get('enabled') else ''))
+            if s.get('pollution', -1) >= 0:
+                rows.append('  污染度：%s%s' % (s['pollution'], {'plague': '，目标瘟疫之地', 'normal': '，目标普通图'}.get(s.get('mapWant'), '')))
+            if syn.get('paused'):
+                rows.append('  合成已暂停：%s' % syn['paused'])
+            ms = s.get('materialStash') or {}
+            for label, part in (('合成', syn), ('存仓', dep), ('材料箱', ms), ('腐蚀', cor), ('开箱', box), ('地图', plague),
+                                ('交易船', trade), ('制作', craft)):
+                if part.get('last'):
+                    rows.append('  %s：%s' % (label, part['last']))
+        if not rows:
+            rows = ['正在自动重启游戏，进度看日志。' if self.ctl.restart_pending
+                    else '没有连接到游戏。先启动游戏再点“开始”。' if self.ctl.enabled else '未开始。']
+        text = '\n'.join(rows)
+        if getattr(self, '_last_status', None) != text:
+            self._last_status = text
+            self.status_text.configure(state='normal')
+            self.status_text.delete('1.0', 'end')
+            self.status_text.insert('end', text)
+            self.status_text.configure(state='disabled')
+        self.state_label.configure(text='运行中' if self.ctl.enabled else '已停止')
+
+
+if __name__ == '__main__':
+    App().mainloop()

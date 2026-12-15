@@ -1,0 +1,277 @@
+# -*- coding: utf-8 -*-
+"""重启游戏前等云同步的测试。不碰真的游戏和 Steam。运行：python -m pytest test_restart.py"""
+import os
+
+import pytest
+
+import steam_cloud
+import tbh_lite
+
+APP = '3678970'
+
+
+def lines(*msgs, app=APP):
+    return ''.join('[2026-12-15 11:20:02] [AppID %s] %s\n' % (app, m) for m in msgs)
+
+
+EXIT = 'Starting sync (up,AC Exit,)'
+
+
+@pytest.mark.parametrize('text,want', [
+    ('', 'none'),
+    (lines('Starting sync (AC Launch,down,)', 'Successfully synced to ChangeNumber 0'), 'none'),
+    (lines(EXIT, 'AutoCloud complete', 'Need to upload file a.es3', 'Upload OK for file a.es3'), 'syncing'),
+    (lines(EXIT, 'Upload complete, result OK'), 'ok'),
+    (lines(EXIT, 'Upload complete in build list'), 'ok'),
+    (lines(EXIT, 'Upload complete, result OK', 'Job Canceled'), 'ok'),
+    (lines(EXIT, 'Upload batch initiated, ID: 1', 'Job Canceled'), 'failed'),
+    (lines(EXIT, 'Upload complete, result Timeout'), 'failed'),
+    (lines(EXIT, "BYieldingBuildFileListToSync Failed for 'up,AC Exit,'"), 'failed'),
+    (lines('Starting sync (AC Exit,Sync Disabled,)', "Failed sync for 'AC Exit,Sync Disabled,' [login=false]"), 'failed'),
+    # 失败以后 Steam 重连补传成功
+    (lines(EXIT, "BYieldingBuildFileListToSync Failed for 'up,AC Exit,'", 'Starting sync (eval,)', 'Eval complete',
+           'Starting sync (up,)', 'Upload complete, result OK'), 'ok'),
+    # 失败以后的下载、比对不能当成传完
+    (lines(EXIT, "BYieldingBuildFileListToSync Failed for 'up,AC Exit,'", 'Starting sync (eval,)',
+           "Currently already synced to global change number '89', should be nothing to download"), 'failed'),
+    # 失败以后 Steam 重连比对，发现文件都和云端一致，不会再传（2026-12-15 11:37 的真实情况）
+    (lines(EXIT, "BYieldingBuildFileListToSync Failed for 'up,AC Exit,'", 'Starting sync (eval,)',
+           "Currently already synced to global change number '89', should be nothing to download",
+           'File is in sync a.es3', 'File is in sync b.es3', 'Eval complete'), 'ok'),
+    # 比对发现还有没传的、云端有更新的，或者比对没做完，都不能当成传完
+    (lines(EXIT, 'Upload complete, result Failure', 'Starting sync (eval,)', 'File is in sync a.es3',
+           'Need to upload file b.es3', 'Eval complete'), 'failed'),
+    (lines(EXIT, 'Upload complete, result Failure', 'Starting sync (eval,)', 'File is in sync a.es3',
+           'Need to download file b.es3', 'Eval complete'), 'failed'),
+    (lines(EXIT, 'Upload complete, result Failure', 'Starting sync (eval,)', 'File is in sync a.es3'), 'failed'),
+    (lines(EXIT, 'Upload complete, result Failure', 'Starting sync (eval,)', 'Eval complete'), 'failed'),
+    # 还没开始上传时的比对不算
+    (lines('Starting sync (eval,)', 'File is in sync a.es3', 'Eval complete'), 'none'),
+    # 别的游戏的同步不算
+    (lines(EXIT, 'Upload complete, result OK', app='730'), 'none'),
+])
+def test_sync_state(text, want):
+    assert steam_cloud.sync_state(text, APP) == want
+
+
+def test_watch_ignores_older_records_and_survives_rotation(tmp_path):
+    log = tmp_path / 'cloud_log.txt'
+    log.write_text(lines(EXIT, 'Upload complete, result OK'), encoding='utf-8')
+    w = steam_cloud.CloudWatch(APP, str(log))
+    assert w.state() == 'none'
+    with open(str(log), 'a', encoding='utf-8') as f:
+        f.write(lines(EXIT))
+    assert w.state() == 'syncing'
+    os.replace(str(log), str(tmp_path / 'cloud_log.previous.txt'))
+    log.write_text(lines('Upload complete, result OK')[:60] + '\n', encoding='utf-8')
+    log.write_text('[x] [AppID %s] Upload complete, result OK\n' % APP, encoding='utf-8')
+    assert w.state() == 'ok'
+
+
+def test_watch_without_steam_log():
+    assert steam_cloud.CloudWatch(APP, '').state() == 'unknown'
+
+
+class FakeInst:
+    def __init__(self, pid):
+        self.pid = pid
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    def stop(self):
+        pass
+
+
+class Rig:
+    """假的游戏进程和 Steam，手动拨时间。"""
+
+    def __init__(self, monkeypatch):
+        self.pids, self.sync, self.logs = {100}, 'none', []
+        self.closed, self.killed, self.launched = [], [], []
+        self.now = 1000.0
+        rig = self
+
+        class Watch:
+            def __init__(self, app_id):
+                assert 100 in rig.pids, '要在关游戏之前开始看日志'
+
+            def state(self):
+                return rig.sync
+
+        monkeypatch.setattr(steam_cloud, 'CloudWatch', Watch)
+        monkeypatch.setattr(steam_cloud, 'close_windows', lambda pid: self.closed.append(pid) or 1)
+        self.steam, self.steam_on, self.steam_quits, self.other_app = [], True, True, 0
+        monkeypatch.setattr(steam_cloud, 'run_steam', self.run_steam)   # 绝不能碰真的 Steam
+        monkeypatch.setattr(steam_cloud, 'running_app', lambda: self.other_app)
+        monkeypatch.setattr(tbh_lite.subprocess, 'run', self.kill)
+        monkeypatch.setattr(tbh_lite.os, 'startfile', self.launched.append, raising=False)
+        c = tbh_lite.Controller(self.logs.append, {'autoRecoverGame': True}, None, None, None)
+        c.game_pids = lambda: set(self.pids)
+        c.steam_running = lambda: self.steam_on
+        self.c = c
+        self.inst = FakeInst(100)
+        c.instances[100] = self.inst
+        c.restart_game(self.inst, '测试', self.now)
+
+    def kill(self, args, **kw):
+        self.killed.append(int(args[2]))
+        self.pids.discard(int(args[2]))
+
+    def run_steam(self, argument):
+        self.steam.append(argument)
+        if argument == '-silent':
+            self.steam_on = True
+        elif self.steam_quits:
+            self.steam_on = False
+
+    def go(self, seconds):
+        for _ in range(int(seconds // 5)):
+            self.now += 5
+            self.c.restart_progress(self.now)
+
+    def said(self, word):
+        return sum(word in x for x in self.logs)
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    return Rig(monkeypatch)
+
+
+def test_normal_close_then_wait_for_upload(rig):
+    assert rig.closed == [100] and rig.inst.closed
+    rig.pids.clear()
+    rig.go(10)
+    assert rig.killed == []
+    rig.sync = 'syncing'
+    rig.go(60)
+    assert rig.launched == []
+    rig.sync = 'ok'
+    rig.go(5)
+    assert rig.launched == ['steam://rungameid/' + APP]
+    rig.pids.add(200)
+    rig.go(5)
+    assert rig.c.restart_pending is None
+
+
+def test_force_kill_only_when_close_does_not_work(rig):
+    rig.go(10)
+    assert rig.killed == []
+    rig.go(15)
+    assert rig.killed == [100]
+
+
+def test_failed_sync_keeps_game_closed_until_retry_succeeds(rig):
+    rig.pids.clear()
+    rig.sync = 'failed'
+    rig.go(3600)
+    assert rig.launched == []
+    assert rig.said('没有重开') == 1
+    rig.sync = 'ok'
+    rig.go(5)
+    assert len(rig.launched) == 1
+
+
+@pytest.mark.parametrize('state', ['none', 'unknown', 'syncing'])
+def test_unconfirmed_sync_never_reopens(rig, state):
+    rig.pids.clear()
+    rig.sync = state
+    rig.go(3600)
+    assert rig.launched == []
+    assert rig.said('没有重开') == 1
+
+
+def test_manual_reopen_while_waiting_ends_the_wait(rig):
+    rig.pids.clear()
+    rig.sync = 'failed'
+    rig.go(30)
+    rig.pids.add(300)
+    rig.go(5)
+    assert rig.c.restart_pending is None and rig.launched == []
+
+
+def test_stop_cancels_pending_reopen(rig):
+    rig.pids.clear()
+    rig.c.handle(('stop', None))
+    rig.sync = 'ok'
+    rig.go(30)
+    assert rig.launched == []
+
+
+def test_does_not_attach_again_while_game_is_closing(rig, monkeypatch):
+    monkeypatch.setattr(tbh_lite, 'Instance', lambda *a: pytest.fail('不该再连正在关的游戏'))
+    rig.c.enabled = True
+    rig.c.refresh_status = lambda: None
+    rig.c.tick(rig.now + 5)
+    assert rig.c.instances == {}
+
+
+def test_failed_upload_restarts_steam_then_reopens_game(rig):
+    rig.pids.clear()
+    rig.sync = 'failed'
+    rig.go(170)
+    assert rig.steam == []                       # 先给 Steam 自己恢复、或人点重试的时间
+    rig.go(20)
+    assert rig.steam == ['-shutdown', '-silent']
+    assert rig.launched == []
+    rig.sync = 'syncing'
+    rig.go(10)
+    assert rig.launched == []
+    rig.sync = 'ok'
+    rig.go(5)
+    assert rig.launched == ['steam://rungameid/' + APP]
+
+
+def test_upload_recovering_by_itself_leaves_steam_alone(rig):
+    rig.pids.clear()
+    rig.sync = 'failed'
+    rig.go(120)
+    rig.sync = 'syncing'
+    rig.go(120)
+    rig.sync = 'failed'
+    rig.go(120)
+    assert rig.steam == []
+
+
+def test_steam_restarts_are_limited(rig):
+    rig.pids.clear()
+    rig.sync = 'failed'
+    rig.go(7200)
+    assert rig.steam == ['-shutdown', '-silent'] * 3
+    assert rig.launched == [] and rig.said('请检查网络') == 1
+
+
+def test_stuck_upload_also_restarts_steam(rig):
+    rig.pids.clear()
+    rig.sync = 'syncing'
+    rig.go(590)
+    assert rig.steam == []
+    rig.go(30)
+    assert rig.steam == ['-shutdown', '-silent']
+
+
+def test_other_steam_game_blocks_steam_restart(rig):
+    rig.pids.clear()
+    rig.sync, rig.other_app = 'failed', 730
+    rig.go(1200)
+    assert rig.steam == [] and rig.said('别的 Steam 游戏') == 1
+    rig.other_app = 0
+    rig.go(15)
+    assert rig.steam == ['-shutdown', '-silent']
+
+
+def test_slow_steam_exit_is_waited_for_not_killed(rig):
+    rig.pids.clear()
+    rig.sync, rig.steam_quits = 'failed', False
+    rig.go(900)
+    assert rig.steam == ['-shutdown'] and rig.killed == []
+    rig.steam_on = False
+    rig.go(5)
+    assert rig.steam == ['-shutdown', '-silent']
+
+
+@pytest.mark.parametrize('ship,protect,want', [(True, True, True), (True, False, True), (False, True, True), (False, False, False)])
+def test_prices_are_fetched_for_protection_without_ship(ship, protect, want):
+    assert tbh_lite.needs_prices({'autoTradeShip': ship, 'tradeProtectQualified': protect}) is want
