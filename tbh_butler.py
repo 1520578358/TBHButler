@@ -19,7 +19,7 @@ import frida
 import steam_cloud
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -643,6 +643,8 @@ POPUP_FROZEN_RESTART_SECONDS = 60
 POPUP_ANY_RESTART_SECONDS = 120
 # 有宝箱却这么久一个都没开成，当作游戏卡住
 BOX_STALL_RESTART_SECONDS = 20 * 60
+# 游戏窗口连续这么久“未响应”，就直接结束它再重开（关窗口的消息它也收不到）
+HANG_RESTART_SECONDS = 120
 # 自动重启时，先正常关窗口让游戏自己存档退出；这么久还没退才强制结束
 CLOSE_WAIT_SECONDS = 20
 # 游戏退出后这么久还没看到云存档传完，就提示一次（不重开，继续等）
@@ -784,8 +786,11 @@ class Controller(threading.Thread):
         self.restart_times = []
         self.restart_pending = None
         self.restart_gave_up = False
+        self.hung_since = {}
+        self.hung_checked = 0
 
     def run(self):
+        threading.Thread(target=self.hang_loop, daemon=True).start()
         last_scan = 0
         while True:
             try:
@@ -814,6 +819,10 @@ class Controller(threading.Thread):
                     inst.next_start_at = 0
                     inst.started = False
                 self.tick(time.time())
+        elif kind == 'hung':
+            if self.enabled and not self.restart_pending:
+                self.drop(arg['inst'])
+                self.begin_restart(arg['inst'].pid, arg['watch'], arg['old_pids'], time.time())
         elif kind == 'stop':
             self.enabled = False
             if self.restart_pending:
@@ -890,7 +899,7 @@ class Controller(threading.Thread):
 
     def watchdog(self, now):
         """游戏卡住时自动恢复：服务器错误提示能点确认就点；点不掉、或游戏已经停住、
-        或有宝箱 20 分钟没开成，就关掉游戏，等云存档传完再通过 Steam 打开，重新登录后数据和服务器对齐。"""
+        或有宝箱 20 分钟没开成，就关掉游戏（窗口无响应见 check_hang），等云存档传完再通过 Steam 打开，重新登录后数据和服务器对齐。"""
         self.restart_progress(now)
         if not self.cfg.get('autoRecoverGame', True):
             return
@@ -920,26 +929,69 @@ class Controller(threading.Thread):
             if reason:
                 self.restart_game(inst, reason, now)
 
-    def restart_game(self, inst, reason, now):
+    def hang_loop(self):
+        while True:
+            time.sleep(5)
+            try:
+                self.check_hang(time.time())
+            except Exception as e:
+                self.log('检查游戏是否无响应时出错：%s' % e)
+
+    def check_hang(self, now):
+        """游戏窗口一直“未响应”就结束它。单独一个线程：游戏卡死时后台线程可能正等着游戏内脚本
+        回话，也一起卡住；游戏进程结束后它才会醒，再去等云存档、重开游戏。"""
+        if now - self.hung_checked > 30:
+            self.hung_since.clear()   # 电脑刚睡醒，之前的时间不算
+        self.hung_checked = now
+        if not self.enabled or self.restart_pending or not self.cfg.get('autoRecoverGame', True):
+            self.hung_since.clear()
+            return
+        for pid, inst in list(self.instances.items()):
+            if inst.detached or not inst.started or not steam_cloud.window_hung(pid):
+                self.hung_since.pop(pid, None)
+                continue
+            seconds = int(now - self.hung_since.setdefault(pid, now))
+            if seconds < HANG_RESTART_SECONDS:
+                continue
+            self.hung_since.pop(pid)
+            reason = '游戏窗口 %d 秒没有响应' % seconds
+            if not self.restart_allowed(pid, reason, now):
+                continue
+            self.cmds.put(('hung', {'inst': inst, 'watch': steam_cloud.CloudWatch(STEAM_APP_ID),
+                                    'old_pids': self.game_pids() | {pid}}))
+            self.kill_game(pid, reason)
+
+    def restart_allowed(self, pid, reason, now):
         recent = [t for t in self.restart_times if now - t < RESTART_WINDOW_SECONDS]
         if len(recent) >= RESTART_MAX_IN_WINDOW:
             if not self.restart_gave_up:
                 self.restart_gave_up = True
                 self.log('[%d] [自动周期] %s。%d 小时内已经自动重启 %d 次还没好，不再重启，请人工看一下游戏。' % (
-                    inst.pid, reason, RESTART_WINDOW_SECONDS // 3600, len(recent)))
-            return
+                    pid, reason, RESTART_WINDOW_SECONDS // 3600, len(recent)))
+            return False
         self.restart_times = recent + [now]
+        return True
+
+    def restart_game(self, inst, reason, now):
         pid = inst.pid
+        if not self.restart_allowed(pid, reason, now):
+            return
         self.log('[%d] [自动周期] %s，先关掉游戏，等云存档传完再重新打开。' % (pid, reason))
         # 日志要从关游戏之前开始看，才不会漏掉退出时的那次上传
         watch = steam_cloud.CloudWatch(STEAM_APP_ID)
         old_pids = self.game_pids() | {pid}
-        inst.close()
-        self.instances.pop(pid, None)
+        self.drop(inst)
         try:
             steam_cloud.close_windows(pid)
         except Exception as e:
             self.log('[%d] 正常关闭游戏失败：%s' % (pid, e))
+        self.begin_restart(pid, watch, old_pids, now)
+
+    def drop(self, inst):
+        inst.close()
+        self.instances.pop(inst.pid, None)
+
+    def begin_restart(self, pid, watch, old_pids, now):
         self.restart_pending = {'pid': pid, 'old_pids': old_pids, 'watch': watch, 'kill_at': now + CLOSE_WAIT_SECONDS,
                                 'exited_at': None, 'noticed': False, 'synced': False, 'launch_at': 0, 'tries': 0,
                                 'state': None, 'state_at': now, 'steam_closing': False, 'steam_tries': 0, 'steam_note': False}
@@ -1019,8 +1071,8 @@ class Controller(threading.Thread):
         except Exception as e:
             self.log('[自动周期] 重启 Steam 失败：%s' % e)
 
-    def kill_game(self, pid):
-        self.log('[%d] [自动周期] 游戏没有自己退出，强制结束。' % pid)
+    def kill_game(self, pid, why='游戏没有自己退出'):
+        self.log('[%d] [自动周期] %s，强制结束。' % (pid, why))
         try:
             subprocess.run(['taskkill', '/PID', str(pid), '/F'], capture_output=True,
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000), check=False)
@@ -1232,7 +1284,7 @@ class App(tk.Tk):
         ttk.Label(box, text='检测间隔（秒，15–60）').grid(row=1, column=0, sticky='e', **pad)
         self.spin(box, 'boxScanIntervalSeconds', 15, 60).grid(row=1, column=1, sticky='w', **pad)
         ttk.Label(box, text='背包满时暂停，存仓腾出空位后继续。').grid(row=2, column=0, columnspan=2, sticky='w', **pad)
-        self.check(box, 'autoRecoverGame', '游戏卡住自动恢复（服务器报错弹窗点不掉、\n或有箱子 20 分钟开不掉时，\n关掉游戏，等云存档传完再打开）').grid(
+        self.check(box, 'autoRecoverGame', '游戏卡住自动恢复（服务器报错弹窗点不掉、\n箱子 20 分钟开不掉、或窗口 2 分钟没响应时，\n关掉游戏，等云存档传完再打开）').grid(
             row=3, column=0, columnspan=2, sticky='w', **pad)
 
         mp = ttk.LabelFrame(row, text='自动地图')

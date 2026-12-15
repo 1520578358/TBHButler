@@ -280,6 +280,51 @@ function liteEnrichProduced(rows, logRows) {
     return rows;
 }
 
+// ==== TBH Butler: 只存进已解锁的仓库 ====
+// 原版在当前游戏构建里自己从 7 页共 343 格挑第一个空格，没看这一页解没解锁，前面的页满了就会存进
+// 没解锁的仓库，玩家拿不出来。存档里每格的 IsUnLock 不能用，游戏加载时一律写成 1。
+// 这里用游戏自己算已解锁页数的 Stash.lau()：基础页 + 符文给的 UnlockStashPageCount + DLC 页。
+// 它要查符文和 DLC，只在游戏主线程（存仓任务里）调用；读不到就报错不存，不退回 7 页。
+var LITE_STASH_PAGES = { rva: 0xa7ada0, className: 'Stash', methodName: 'lau', argCount: 0 };
+var g_liteStashPages = { method: null, count: 0 };
+
+function liteReadStashPages() {
+    var s = g_liteStashPages;
+    if (!s.method) {
+        var method = resolveCubeBridgeMethod(LITE_STASH_PAGES);
+        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);
+        method.fn = new NativeFunction(method.ptr, 'int', ['pointer']);
+        s.method = method;
+    }
+    var count = s.method.fn(s.method.mi) | 0;
+    if (count < 1) throw new Error('读不到已解锁的仓库页数（' + count + '），先不存仓');
+    count = Math.min(count, STASH_PAGE_COUNT);
+    if (count !== s.count) depositLog('自动存仓：已解锁 ' + count + ' 个仓库，只往这些仓库里存。');
+    s.count = count;
+    return count;
+}
+
+var liteOrigOrderedStashTarget = orderedStashTarget;
+orderedStashTarget = function (bridge) {
+    if (!bridge.current) return liteOrigOrderedStashTarget.apply(this, arguments);
+    scanInventory();
+    var limit = liteReadStashPages() * STASH_PAGE_SIZE;
+    var index = Number((g_lastSourceCounts || {}).firstEmptyStashIndex);
+    // 满了只返回空，不设 g_depositRetryAt：那段时间会被当成“忙”，合成、腐蚀跟着停，就永远腾不出空位
+    return Number.isInteger(index) && index >= 0 && index < limit ? stashTargetFromFlatIndex(index) : null;
+};
+
+function liteStashFullText() { return '已解锁的 ' + g_liteStashPages.count + ' 个仓库都满了'; }
+
+// 仓库占用按已解锁的格子算；还没读到页数时按 343 格算，占用率偏低，只会少腐蚀
+function liteStashUsage(counts) {
+    counts = counts || {};
+    var pages = g_liteStashPages.count;
+    if (!pages) return { used: Math.max(0, Number(counts.stash) || 0), capacity: STASH_SLOT_COUNT };
+    var used = (counts.stashByPage || []).slice(0, pages).reduce(function (sum, n) { return sum + n; }, 0);
+    return { used: used, capacity: pages * STASH_PAGE_SIZE };
+}
+
 // ==== TBH Butler: 按污染度切图 ====
 // 污染度 >= 进入值：去设定的瘟疫层（沿用原版瘟疫切图流程）；
 // 污染度 <  离开值：回到用户记下的普通图。中间区间保持当前去向，避免来回切。
@@ -1627,6 +1672,14 @@ def patch(src):
         '                mapName: (function () { try { return fridaStageName(currentAutoBossStage()); } catch (mapError) { return \'\'; } })(),\n'
         '                consumedCount: metadata.consumedCount,\n'
         '                produced: liteEnrichProduced(produced, gameLogProduced),')
+    # 仓库满的提示、腐蚀的仓库占用都按已解锁的仓库算
+    rep("g_lastDepositResult = '7 个仓库均已满，等待出现空位' +", "g_lastDepositResult = liteStashFullText() + '，等待出现空位' +")
+    rep("depositLog('自动存仓暂停：7 个仓库均已满。' +", "depositLog('自动存仓暂停：' + liteStashFullText() + '。' +")
+    rep("    var warehouseCapacity = STASH_SLOT_COUNT;\n    var warehouseUsed = Math.max(0, Number(counts.stash) || 0);\n",
+        "    var warehouse = liteStashUsage(counts);\n    var warehouseCapacity = warehouse.capacity;\n    var warehouseUsed = warehouse.used;\n")
+    rep("    var warehouseUsed = Math.max(0, Number(counts.stash) || 0);\n    var warehousePercent = warehouseUsed * 100 / STASH_SLOT_COUNT;\n",
+        "    var warehouse = liteStashUsage(counts);\n    var warehouseUsed = warehouse.used;\n    var warehousePercent = warehouseUsed * 100 / warehouse.capacity;\n")
+    rep("本账号仓库 ' + warehouseUsed + '/' + STASH_SLOT_COUNT + ' 格", "本账号仓库 ' + warehouseUsed + '/' + warehouse.capacity + ' 格", 2)
     # 8. 主线程队列认识“回普通图”任务
     rep("                    } else if (item.action === 'autoPlagueStageSwitch') {\n"
         "                        processAutoPlagueStageSwitch(item);",

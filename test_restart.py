@@ -275,3 +275,72 @@ def test_slow_steam_exit_is_waited_for_not_killed(rig):
 @pytest.mark.parametrize('ship,protect,want', [(True, True, True), (True, False, True), (False, True, True), (False, False, False)])
 def test_prices_are_fetched_for_protection_without_ship(ship, protect, want):
     assert tbh_butler.needs_prices({'autoTradeShip': ship, 'tradeProtectQualified': protect}) is want
+
+
+@pytest.fixture
+def hang(monkeypatch):
+    """没重启过的控制器，窗口是不是“未响应”由测试决定。"""
+    rig = Rig(monkeypatch)
+    rig.closed.clear()
+    rig.logs.clear()
+    c = rig.c
+    c.restart_pending, c.restart_times, c.enabled = None, [], True
+    rig.inst = FakeInst(100)
+    rig.inst.started, rig.inst.detached, rig.hung = True, False, True
+    c.instances[100] = rig.inst
+    monkeypatch.setattr(steam_cloud, 'window_hung', lambda pid: rig.hung)
+
+    def wait(seconds, step=5):
+        for _ in range(int(seconds // step)):
+            rig.now += step
+            c.check_hang(rig.now)
+    rig.wait = wait
+    return rig
+
+
+def test_hung_window_is_killed_then_waits_for_upload(hang):
+    hang.wait(120)
+    assert hang.killed == []
+    hang.wait(10)
+    assert hang.killed == [100] and hang.closed == []   # 卡死的窗口收不到关闭消息，直接结束
+    assert hang.said('没有响应')
+    hang.c.handle(hang.c.cmds.get_nowait())
+    assert hang.inst.closed and 100 not in hang.c.instances
+    hang.go(60)
+    assert hang.launched == []
+    hang.sync = 'ok'
+    hang.go(10)
+    assert len(hang.launched) == 1
+
+
+def test_short_hang_or_sleep_is_not_a_hang(hang):
+    hang.wait(100)
+    hang.hung = False
+    hang.wait(5)
+    hang.hung = True
+    hang.wait(100)
+    hang.wait(3600, 3600)   # 电脑睡了一小时，醒来不能把睡着的时间算进去
+    hang.wait(100)
+    assert hang.killed == []
+
+
+@pytest.mark.parametrize('off', ['stopped', 'setting', 'not_started'])
+def test_hung_window_left_alone(hang, off):
+    if off == 'stopped':
+        hang.c.enabled = False
+    elif off == 'setting':
+        hang.c.cfg['autoRecoverGame'] = False
+    else:
+        hang.inst.started = False
+    hang.wait(600)
+    assert hang.killed == []
+
+
+def test_hang_counts_toward_restart_limit(hang):
+    hang.c.restart_times = [hang.now] * tbh_butler.RESTART_MAX_IN_WINDOW
+    hang.wait(600)
+    assert hang.killed == [] and hang.said('不再重启') == 1
+
+
+def test_window_hung_reads_real_windows():
+    assert steam_cloud.window_hung(os.getpid()) is False

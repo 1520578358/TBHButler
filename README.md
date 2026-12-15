@@ -29,14 +29,14 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 | --- | --- |
 | 自动合成 | 9 件同品级合 1 件，装备、首饰、材料分别设最高品级。可要求同一物品等级，铭刻材料默认不参与 |
 | 自己挑材料 | 游戏的自动填充选到要卖的材料时，改为从背包、仓库、材料箱里挑 9 个不卖的 |
-| 自动存仓 | 定时存，背包满了立即存，材料先放材料箱 |
+| 自动存仓 | 定时存，背包满了立即存，材料先放材料箱；只存进已解锁的仓库 |
 | 自动腐蚀 | 按类别设品级上限，按仓库占用或污染度触发，可保护灵魂石、供奉材料、杰克入场券、圣物 |
 | 制作再腐蚀 | 把低品级的矿石、锭做成装备再腐蚀，默认关 |
 | 自动开箱 | 自动开箱，并统计近 24 小时和累计的品质占比、珍品记录 |
 | 自动地图 | 待在指定的瘟疫层，或按污染度在瘟疫和普通图之间切换，默认关 |
 | 自动交易船 | 按最低在售价、有没有人求购、成交量筛选，放进游戏的交易船，默认关。**不会**替你在 Steam 市场出售 |
 | 保护能卖的物品 | 符合出售条件的物品不合成、不腐蚀，交易船关着也有效 |
-| 卡住自动恢复 | 服务器报错关不掉、或有箱子 20 分钟开不掉时，等云存档传完再重开游戏；2 小时最多 3 次 |
+| 卡住自动恢复 | 服务器报错关不掉、有箱子 20 分钟开不掉、或游戏窗口 2 分钟没有响应时，等云存档传完再重开游戏；2 小时最多 3 次 |
 | 让开魔方 | 你开着魔方窗口时，脚本停下合成、腐蚀、制作和存仓，关上后继续 |
 
 还没在真实游戏里验证、只跑过模拟测试的：从材料箱取料合成、魔方窗口让开、上传失败后重启 Steam。
@@ -80,7 +80,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -SourceExe "D:\TBHHelper-v1
 ```powershell
 .venv\Scripts\python -m pip install pytest
 .venv\Scripts\python -m pytest test_restart.py
-node --test test_cube_pace.js test_cube_yield.js test_fill_materials.js test_trade_protect.js
+node --test test_cube_pace.js test_cube_yield.js test_fill_materials.js test_stash_pages.js test_trade_protect.js
 ```
 
 `tbh_butler.js` 是生成的，不要直接改；补丁写在 `build_js.py` 里。

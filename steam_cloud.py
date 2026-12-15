@@ -128,6 +128,27 @@ class CloudWatch:
         return sync_state(data.decode('utf-8', 'replace'), self.app_id)
 
 
+def window_hung(pid):
+    """这个进程有没有“未响应”的可见窗口（和任务管理器的判断一样：5 秒没处理窗口消息）。"""
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [proc, wintypes.LPARAM]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+    found = []
+
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and user32.IsHungAppWindow(hwnd):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(proc(visit), 0)
+    return bool(found)
+
+
 def close_windows(pid):
     """给这个进程的可见窗口发关闭消息，等于点窗口的叉，让游戏自己存档退出。返回发了几个窗口。"""
     user32 = ctypes.WinDLL('user32', use_last_error=True)
