@@ -9,7 +9,7 @@ const code = cut('var STASH_PAGE_SIZE = 49;', 'function backpackCapacityState') 
 
 // pages：游戏说解锁了几页；used：每页已放几件
 function rig(pages, used) {
-    const c = vm.createContext({ logs: [], g_depositRetryAt: 0, depositLog: t => c.logs.push(t), scanInventory() {},
+    const c = vm.createContext({ logs: [], g_depositRetryAt: 0, tbhNewBuild: () => false, depositLog: t => c.logs.push(t), scanInventory() {},
         resolveCubeBridgeMethod: () => ({ ptr: 0, mi: 0 }), verifyManagedMethodShape() {},
         NativeFunction: function () { return () => pages; } });
     vm.runInContext(code, c);

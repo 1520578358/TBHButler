@@ -332,9 +332,11 @@ function liteStashUsage(counts) {
 
 // ==== TBH Butler: 按污染度切图 ====
 // 污染度 >= 进入值：去设定的瘟疫层（沿用原版瘟疫切图流程）；
-// 污染度 <  离开值：回到用户记下的普通图。中间区间保持当前去向，避免来回切。
+// 污染度 <  离开值：回到用户记下的普通图。中间区间保持当前去向，避免来回切；
+// 但中间区间里玩家自己从普通图进了瘟疫，就改成留在瘟疫，不拉回来。
 var g_liteMapRule = { enabled: false, enter: 300, leave: 100, normalStageKey: 0 };
 var g_liteMapWant = '';
+var g_liteMapLeftPlague = false;   // 去向是普通图之后，确实看到过人不在瘟疫
 var g_liteMapPollution = -1;
 var g_liteMapPollutionAt = 0;
 var g_liteNormalAwait = null;
@@ -362,6 +364,7 @@ startLoop = function (configJson) {
     };
     if (g_liteMapRule.leave > g_liteMapRule.enter) g_liteMapRule.leave = g_liteMapRule.enter;
     g_liteMapWant = '';
+    g_liteMapLeftPlague = false;
     g_liteMaterialFirst = cfg.materialStashFirst !== false;
     g_liteSweep.queued = false;
     g_liteSweep.await = null;
@@ -443,7 +446,9 @@ function liteRunNormalMapPass() {
     g_liteNormalQueued = true;
     g_queue.push({action: 'liteNormalStageSwitch', stageKey: target.stage.stageKey,
         expectedStageKey: current.stageKey, at: now});
-    liteSetMapResult('污染度 ' + g_liteMapPollution + ' 低于 ' + g_liteMapRule.leave +
+    // 两个数之间也会走到这里（去向还是普通图，人却不在），别写成“低于下限”
+    liteSetMapResult('污染度 ' + g_liteMapPollution + (g_liteMapPollution < g_liteMapRule.leave ?
+        ' 低于 ' + g_liteMapRule.leave : ' 还没到 ' + g_liteMapRule.enter + '，去向仍是普通图') +
         '，准备从 ' + liteStageName(current) + ' 回到 ' + liteStageName(target.stage));
     return false;
 }
@@ -645,18 +650,32 @@ runAutoPlagueMapPass = function () {
         liteSetMapResult('读不到污染度，暂不切图');
         return false;
     }
-    var before = g_liteMapWant;
+    var before = g_liteMapWant, entered = false;
     if (pollution >= g_liteMapRule.enter) g_liteMapWant = 'plague';
     else if (pollution < g_liteMapRule.leave) g_liteMapWant = 'normal';
     else if (!g_liteMapWant) {
         var cur = null;
         try { cur = currentAutoBossStage(); } catch (e) {}
         g_liteMapWant = cur && cur.stageType === 2 ? 'plague' : 'normal';
+    } else if (g_liteMapWant === 'normal' && g_liteMapLeftPlague && !g_liteNormalAwait) {
+        // 看到过人在别处、现在又在瘟疫，而小管家没切过：是玩家自己进去的。
+        // 没看到过人离开，说明是还没来得及回普通图，不能算
+        var here = null;
+        try { here = currentAutoBossStage(); } catch (e) {}
+        if (here && here.stageType === 2) { g_liteMapWant = 'plague'; entered = true; }
+    }
+    if (g_liteMapWant !== 'normal') g_liteMapLeftPlague = false;
+    else if (!g_liteMapLeftPlague) {
+        var seen = null;
+        try { seen = currentAutoBossStage(); } catch (e) {}
+        g_liteMapLeftPlague = !!seen && seen.stageType !== 2;
     }
     if (before !== g_liteMapWant) {
         g_autoPlagueNextCheckAt = 0;   // 去向变了马上检查，不等 7 分钟
         g_liteNormalNextCheckAt = 0;
-        channelLog('自动地图', '污染度 ' + pollution + '，目标改为' + (g_liteMapWant === 'plague' ? '瘟疫之地' : '普通图') + '。');
+        channelLog('自动地图', entered ? '污染度 ' + pollution + '，你自己进了瘟疫之地，就留在瘟疫，降到 ' +
+            g_liteMapRule.leave + ' 以下再回普通图。' :
+            '污染度 ' + pollution + '，目标改为' + (g_liteMapWant === 'plague' ? '瘟疫之地' : '普通图') + '。');
     }
     if (g_liteMapWant === 'plague') return liteOrigPlaguePass.apply(this, arguments);
     return liteRunNormalMapPass();
@@ -852,7 +871,7 @@ var g_liteTrade = { requireBuy: true, minBuyCny: 0, minVolume: 0, protect: true,
 
 function liteIsSoulstoneKey(key) {
     key = Number(key) || 0;
-    return key >= 190000 && key < 191000;
+    return key >= 190000 && key < 200000;   // 1.1.5 起还有空的、丰饶、镀金、碎片、不可交易的
 }
 
 function liteTradeDemandReason(key) {
@@ -1026,15 +1045,34 @@ rpc.exports.litetradeview = function () {
 // 所以开着制作时这些材料不进材料箱、不参与合成，留在背包/仓库里给制作用。
 // 饰品（部位 6）要用宝石，不做。做出来的装备按现有腐蚀规则处理。
 var CRAFT_TYPE_NAMES = ['主武器', '副武器', '头盔', '护甲', '手套', '鞋子', '饰品'];
-var g_liteCraft = { enabled: false, maxGrade: 2, queued: false, pending: null, count: 0, last: '',
+// 专做：Lv.10~20 副武器（2 档，皮革×1 + 铜块×1，500 金币）有机会出至宝冰冻法球，能卖钱。
+// 开着时这两种材料只留给它，不拿去做主武器或 1 档副武器；材料箱里的也用。
+var LITE_ORB = { tier: 2, type: 1, name: 'Lv.10~20 副武器', keys: { 140003: '皮革', 140004: '铜块' } };
+// 丰饶灵魂石（制作类型 8 = MaterialDungeonSoulstone，进资源圣所用）：空灵魂石×1 + 灵魂石碎片×2~5。
+// 下标是难度：普通、噩梦、地狱、折磨。2026-12-20 从游戏配方表读到，材料用量以游戏当时的表为准。
+var LITE_STONE = { type: 8, shard: 191101, empty: 191001, made: [191201, 195201], tiers: [2, 4, 6, 7],
+    names: ['普通', '噩梦', '地狱', '折磨'] };
+var g_liteCraft = { enabled: false, general: false, orb: false, stone: -1, noStash: false, maxGrade: 2, queued: false, pending: null, count: 0, last: '',
     tierBackoff: {}, nextAt: 0, failStreak: 0, recipes: null };
 
 function liteCraftLog(text) { g_liteCraft.last = text; channelLog('自动制作', text); }
 
 function liteCraftKey(key) {
     key = Number(key) || 0;
-    return g_liteCraft.enabled && key >= 140000 && key < 150000 &&
+    if (g_liteCraft.orb && LITE_ORB.keys[key]) return true;
+    return g_liteCraft.general && key >= 140000 && key < 150000 &&
         Math.floor(key / 1000) % 10 <= g_liteCraft.maxGrade;
+}
+
+function liteStoneKey(key) {
+    key = Number(key) || 0;
+    return g_liteCraft.stone >= 0 && (key === LITE_STONE.shard || key === LITE_STONE.empty + g_liteCraft.stone);
+}
+
+// 扫描一次，返回全部物品。scanInventory 自己只返回能合成的，灵魂石不在里面
+function liteCraftScan() {
+    var rows = scanInventory();
+    return g_lastPlacedRows && g_lastPlacedRows.length ? g_lastPlacedRows : (rows || []);
 }
 
 function liteCraftCube() {
@@ -1107,46 +1145,74 @@ function liteCraftRecipes() {
 function liteCraftStock(rows) {
     var stock = {};
     (rows || []).forEach(function (row) {
-        if (!row || !liteCraftKey(row.itemKey) || row.locked || row.equipped || row.serverPending ||
+        if (!row || !(liteCraftKey(row.itemKey) || liteStoneKey(row.itemKey)) || row.locked || row.equipped || row.serverPending ||
                 row.deletedInServer || row.temporaryBlocked) return;
         (row.sources || []).forEach(function (s) {
-            var slotType = s.source === '背包' ? 1 : s.source === '仓库' ? 2 : 0;
-            if (!slotType) return;
             var key = String(row.itemKey);
+            var slotType = s.source === '背包' ? 1 : s.source === '仓库' ? 2 :
+                s.source === '材料仓库' && (liteStoneKey(key) ||
+                    g_liteCraft.orb && !g_liteCraft.noStash && LITE_ORB.keys[key]) ? 6 : 0;
+            if (!slotType) return;
             (stock[key] = stock[key] || []).push({ uid: String(row.uid), slotType: slotType, index: s.index | 0,
                 quantity: Math.max(1, parseInt(s.quantity, 10) || 1) });
         });
     });
+    // 先用背包和仓库里的，材料箱放最后
+    Object.keys(stock).forEach(function (key) {
+        stock[key].sort(function (a, b) { return (a.slotType === 6) - (b.slotType === 6); });
+    });
     return stock;
+}
+
+// 按用量从库存里挑；不够返回 null
+function liteCraftPicks(stock, need) {
+    var picks = [];
+    var ok = Object.keys(need).every(function (key) {
+        var left = need[key];
+        (stock[key] || []).forEach(function (s) {
+            if (left <= 0) return;
+            var take = Math.min(left, s.quantity);
+            picks.push({ key: Number(key), uid: s.uid, slotType: s.slotType, quantity: take, before: s.quantity });
+            left -= take;
+        });
+        return left <= 0;
+    });
+    return ok ? picks : null;
+}
+
+function liteStonePlan(stock) {
+    if (g_liteCraft.stone < 0 || (g_liteCraft.tierBackoff.stone || 0) > Date.now()) return null;
+    var recipe = g_liteCraft.recipes.filter(function (r) { return r.tier === LITE_STONE.tiers[g_liteCraft.stone]; })[0];
+    var need = recipe && recipe.types[LITE_STONE.type];
+    // 配方里必须正好是这两样，游戏改了配方就不做
+    if (!need || Object.keys(need).length !== 2 || !Object.keys(need).every(liteStoneKey)) return null;
+    var picks = liteCraftPicks(stock, need);
+    return picks && { tier: recipe.tier, type: LITE_STONE.type, stone: true, backoff: 'stone', gold: recipe.gold,
+        level: recipe.level, picks: picks };
 }
 
 function liteCraftPlan(rows) {
     if (!g_liteCraft.recipes) g_liteCraft.recipes = liteCraftRecipes();
     var stock = liteCraftStock(rows);
     if (!Object.keys(stock).length) return null;
+    var stone = liteStonePlan(stock);
+    if (stone) return stone;
     var now = Date.now();
-    for (var r = 0; r < g_liteCraft.recipes.length; r++) {
-        var recipe = g_liteCraft.recipes[r];
+    var isOrb = function (recipe, type) { return g_liteCraft.orb && recipe.tier === LITE_ORB.tier && type === LITE_ORB.type; };
+    // 专做的那一种排最前
+    var order = g_liteCraft.orb ? g_liteCraft.recipes.filter(function (x) { return x.tier === LITE_ORB.tier; })
+        .concat(g_liteCraft.recipes) : g_liteCraft.recipes;
+    for (var r = 0; r < order.length; r++) {
+        var recipe = order[r], orbTurn = order !== g_liteCraft.recipes && r === 0;
         if ((g_liteCraft.tierBackoff[recipe.tier] || 0) > now) continue;
         for (var type = 0; type <= 5; type++) {
+            if (orbTurn && type !== LITE_ORB.type) continue;
             var need = recipe.types[type];
             if (!need || !Object.keys(need).length) continue;
-            var ok = Object.keys(need).every(function (key) {
-                if (!liteCraftKey(key)) return false;
-                var have = (stock[key] || []).reduce(function (n, s) { return n + s.quantity; }, 0);
-                return have >= need[key];
-            });
-            if (!ok) continue;
-            var picks = [];
-            Object.keys(need).forEach(function (key) {
-                var left = need[key];
-                (stock[key] || []).forEach(function (s) {
-                    if (left <= 0) return;
-                    var take = Math.min(left, s.quantity);
-                    picks.push({ key: Number(key), uid: s.uid, slotType: s.slotType, quantity: take, before: s.quantity });
-                    left -= take;
-                });
-            });
+            if (g_liteCraft.orb && !isOrb(recipe, type) &&
+                    Object.keys(need).some(function (key) { return LITE_ORB.keys[key]; })) continue;
+            var picks = Object.keys(need).every(liteCraftKey) && liteCraftPicks(stock, need);
+            if (!picks) continue;
             return { tier: recipe.tier, type: type, gold: recipe.gold, level: recipe.level, picks: picks };
         }
     }
@@ -1159,6 +1225,11 @@ function liteCraftUidQuantities(rows) {
         q[String(row.uid)] = (row.sources || []).reduce(function (n, s) { return n + Math.max(1, parseInt(s.quantity, 10) || 1); }, 0);
     });
     return q;
+}
+
+function liteCraftName(item) {
+    return item.stone ? '丰饶灵魂石 - ' + LITE_STONE.names[LITE_STONE.tiers.indexOf(item.tier)] :
+        item.tier + ' 档' + CRAFT_TYPE_NAMES[item.type];
 }
 
 function liteCraftBusy() { return !!(g_liteCraft.queued || g_liteCraft.pending); }
@@ -1184,24 +1255,27 @@ function liteCraftPass() {
         if (now - p.at < 1500) return;
         var cube = resolveSynthesisBridge();
         if (cube.busy.fn(cube.busy.mi) && now - p.at < 60000) return;
-        var rows = scanInventory() || g_lastPlacedRows || [];
+        var rows = liteCraftScan();
         var q = liteCraftUidQuantities(rows);
         var consumed = p.picks.some(function (pick) { return (q[pick.uid] || 0) < pick.before; });
         if (!consumed && now - p.at < (cube.busy.fn(cube.busy.mi) ? 60000 : 8000)) return;
         g_liteCraft.pending = null;
         g_queue.push({ action: 'liteCraftReset', at: now });
-        var recipeText = p.tier + ' 档' + CRAFT_TYPE_NAMES[p.type];
+        var recipeText = liteCraftName(p);
         if (!consumed) {
-            liteCraftFail(p.tier, '制作' + recipeText + '没有执行（游戏没扣材料，可能金币或等级不够）', 30 * 60000);
+            liteCraftFail(p.backoff || p.tier, '制作' + recipeText + '没有执行（游戏没扣材料，可能金币或等级不够）', 30 * 60000);
             return;
         }
         g_liteCraft.count++;
         g_liteCraft.failStreak = 0;
-        var made = (rows || []).filter(function (row) { return !p.beforeUids[String(row.uid)]; });
+        // 灵魂石会叠进已有的那一堆，所以看数量多了多少，不看有没有新编号
+        var made = rows.map(function (row) {
+            var key = Number(row.itemKey), uid = String(row.uid);
+            var right = p.stone ? LITE_STONE.made.some(function (base) { return key === base + LITE_STONE.tiers.indexOf(p.tier); }) : key >= 300000;
+            return { uid: uid, itemKey: row.itemKey, grade: row.grade || '', count: right ? q[uid] - (p.beforeQuantities[uid] || 0) : 0 };
+        }).filter(function (m) { return m.count > 0; });
         g_liteCraft.last = '制作' + recipeText + '完成';
-        emit('lite_craft_done', { tier: p.tier, type: p.type, made: made.map(function (row) {
-            return { uid: String(row.uid), itemKey: row.itemKey, grade: row.grade || '' };
-        }) });
+        emit('lite_craft_done', { tier: p.tier, type: p.type, made: made });
         return;
     }
     if (g_liteCraft.queued || now < g_liteCraft.nextAt) return;
@@ -1227,11 +1301,9 @@ function liteProcessCraft(item) {
         var c = liteCraftCube();
         var recipe = (g_liteCraft.recipes || []).filter(function (r) { return r.tier === item.tier; })[0];
         if (!recipe) throw new Error('找不到第 ' + item.tier + ' 档制作配方');
-        var rows = scanInventory() || g_lastPlacedRows || [];
+        var rows = liteCraftScan();
         var byUid = {};
         rows.forEach(function (row) { byUid[String(row.uid)] = row; });
-        var beforeUids = {};
-        rows.forEach(function (row) { beforeUids[String(row.uid)] = true; });
         bridge.reset.fn(bridge.reset.mi);
         if (!bridge.selectSpecificRecipe.fn(recipe.xp, bridge.selectSpecificRecipe.mi) ||
                 !sameNativePointer(liteCraftStatic('bikk'), recipe.xp)) throw new Error('切换到制作配方失败');
@@ -1241,13 +1313,21 @@ function liteProcessCraft(item) {
         for (var i = 0; i < item.picks.length; i++) {
             var pick = item.picks[i], row = byUid[pick.uid];
             var source = row && (row.sources || []).filter(function (s) {
-                return (pick.slotType === 1 && s.source === '背包') || (pick.slotType === 2 && s.source === '仓库');
+                return (pick.slotType === 1 && s.source === '背包') || (pick.slotType === 2 && s.source === '仓库') ||
+                    (pick.slotType === 6 && s.source === '材料仓库');
             })[0];
             if (!source) { bridge.reset.fn(bridge.reset.mi); return; }   // 材料刚被挪走，下一轮重算
-            var r = c.addQty.fn(pick.slotType, source.index | 0, pick.quantity, 0, c.addQty.mi);
+            // 材料箱的“位置”是物品编号，不是第几格
+            var r = c.addQty.fn(pick.slotType, pick.slotType === 6 ? pick.key : source.index | 0, pick.quantity, 0, c.addQty.mi);
             if (r !== 0) {
                 bridge.reset.fn(bridge.reset.mi);
-                liteCraftFail(item.tier, '制作材料放不进魔方：' + (E_ADD_CUBE_RESULT_NAMES[r] || ('结果 ' + r)), 30 * 60000);
+                if (pick.slotType === 6 && !item.stone) {
+                    g_liteCraft.noStash = true;
+                    liteCraftLog('材料箱里的' + LITE_ORB.keys[pick.key] + '放不进魔方（' + (E_ADD_CUBE_RESULT_NAMES[r] || ('结果 ' + r)) +
+                        '），以后只用背包和仓库里的。');
+                    return;
+                }
+                liteCraftFail(item.backoff || item.tier, '制作材料放不进魔方：' + (E_ADD_CUBE_RESULT_NAMES[r] || ('结果 ' + r)), 30 * 60000);
                 return;
             }
             picks.push({ uid: pick.uid, before: (row.sources || []).reduce(function (n, s) {
@@ -1255,12 +1335,15 @@ function liteProcessCraft(item) {
         }
         if (bridge.refreshRecipe) bridge.refreshRecipe.fn(0, bridge.refreshRecipe.mi);
         bridge.triggerRecipe.fn(bridge.triggerRecipe.mi);
-        g_liteCraft.pending = { at: Date.now(), tier: item.tier, type: item.type, picks: picks, beforeUids: beforeUids };
-        liteCraftLog('开始制作 ' + item.tier + ' 档' + CRAFT_TYPE_NAMES[item.type] + '（' +
-            item.picks.map(function (p) { return p.key + '×' + p.quantity; }).join('、') + '，' + item.gold + ' 金币）。');
+        g_liteCraft.pending = { at: Date.now(), tier: item.tier, type: item.type, stone: !!item.stone, backoff: item.backoff,
+            picks: picks, beforeQuantities: liteCraftUidQuantities(rows) };
+        var special = g_liteCraft.orb && item.tier === LITE_ORB.tier && item.type === LITE_ORB.type;
+        liteCraftLog('开始制作 ' + (special ? LITE_ORB.name : liteCraftName(item)) + '（' +
+            item.picks.map(function (p) { return (special && LITE_ORB.keys[p.key] ||
+                item.stone && (p.key === LITE_STONE.shard ? '灵魂石碎片' : '空灵魂石') || p.key) + '×' + p.quantity; }).join('、') + '，' + item.gold + ' 金币）。');
     } catch (e) {
         try { if (bridge) bridge.reset.fn(bridge.reset.mi); } catch (resetError) {}
-        liteCraftFail(item.tier, '制作出错：' + chineseError(e), 30 * 60000);
+        liteCraftFail(item.backoff || item.tier, '制作出错：' + chineseError(e), 30 * 60000);
     }
 }
 
@@ -1297,7 +1380,12 @@ var liteCraftStartLoop = startLoop;
 startLoop = function (configJson) {
     var cfg = {};
     try { cfg = JSON.parse(configJson || '{}') || {}; } catch (e) {}
-    g_liteCraft.enabled = cfg.liteCraft === true;
+    g_liteCraft.general = cfg.liteCraft === true;
+    g_liteCraft.orb = cfg.liteCraftOrb === true;
+    var stone = parseInt(cfg.liteCraftStone, 10);
+    g_liteCraft.stone = stone >= 0 && stone <= 3 ? stone : -1;
+    g_liteCraft.enabled = g_liteCraft.general || g_liteCraft.orb || g_liteCraft.stone >= 0;
+    g_liteCraft.noStash = false;
     g_liteCraft.maxGrade = Math.max(0, Math.min(2, parseInt(cfg.liteCraftMaxGrade, 10) || 0));
     if (cfg.liteCraftMaxGrade == null) g_liteCraft.maxGrade = 2;
     g_liteCraft.queued = false;
@@ -1308,12 +1396,25 @@ startLoop = function (configJson) {
     return liteCraftStartLoop.apply(this, arguments);
 };
 
+// 手上各种物品的数量。只在打开“灵魂石”页时调，用最近一次扫描的结果，不碰游戏
+rpc.exports.liteitemcounts = function () {
+    var counts = {};
+    (g_lastPlacedRows || []).forEach(function (row) {
+        counts[row.itemKey] = (counts[row.itemKey] || 0) + (row.sources || []).reduce(function (n, s) {
+            return n + Math.max(1, parseInt(s.quantity, 10) || 1); }, 0);
+    });
+    return JSON.stringify(counts);
+};
+
 // ==== TBH Butler: 服务器错误提示 ====
 // 游戏遇到服务器报错（5001 物品对不上、9005 Steam 暂不可用等）时调 bex.olf 弹出
 // ServerPopUpObject。有两种：带确认按钮的，点掉就能继续；不带按钮的，游戏同时把
 // Time.timeScale 设成 0 停住，只能重开游戏。这里只负责看见它、能点就点确认，
 // 要不要重启游戏由外面的助手决定。
-var g_liteSrvPopup = { offsets: null, since: 0, presses: 0, lastPressAt: 0, text: '', visible: false };
+// 新版（1.1.5）把它挪到了单独的 ServerIssuePopup，由弹窗管理器按类型存着，UIManager 上不再有
+// Ui_Popup。重试用完后的那种（带“前往 Steam 公告”）算 fatal：确认按钮不是关提示，点了也接不上，直接重开。
+var g_liteSrvPopup = { offsets: null, since: 0, presses: 0, lastPressAt: 0, text: '', visible: false, fatal: false };
+var g_liteIssuePopup = null;
 
 function liteFieldOffsetUp(obj, name) {
     var k = il2cpp.objectGetClass(obj);
@@ -1324,11 +1425,96 @@ function liteFieldOffsetUp(obj, name) {
     return null;
 }
 
+function liteIssuePopupLayout() {
+    if (g_liteIssuePopup) return g_liteIssuePopup;
+    var info = classInfo('TaskbarHero', 'ServerIssuePopup');
+    var f = info.fields;
+    if (f._checkButton == null || f._noticeText == null || f._steamNoticeLinkButton == null)
+        throw new Error('游戏报错弹窗的字段变了');
+    // 管理器类名是混淆的，每版都变，按“类型 → 弹窗”的字典字段找
+    var countApi = api('il2cpp_image_get_class_count', 'int', ['pointer']);
+    var classApi = api('il2cpp_image_get_class', 'pointer', ['pointer', 'int']);
+    var img = imageByName('Assembly-CSharp.dll'), owner = null, dict = null;
+    for (var i = 0, n = countApi(img); i < n && !owner; i++) {
+        var k = classApi(img, i);
+        if (isBadPtr(k)) continue;
+        var iter = Memory.alloc(PTR);
+        iter.writePointer(ptr(0));
+        for (var fi = il2cpp.classGetFields(k, iter); !fi.isNull(); fi = il2cpp.classGetFields(k, iter)) {
+            if (cstr(il2cpp.typeGetName(il2cpp.fieldGetType(fi))) !==
+                    'System.Collections.Generic.Dictionary<System.Type,Popup>') continue;
+            owner = k;
+            dict = il2cpp.fieldGetOffset(fi);
+            break;
+        }
+    }
+    if (!owner) throw new Error('找不到游戏的弹窗管理器');
+    // 弹窗参数对象：Popup 里唯一一个没起名字的字段
+    var known = { existCloseButton: 1, closeButton: 1, _isClosableByEscape: 1, _isDimmingWindow: 1 };
+    var base = runtimeClassFields(il2cpp.classGetParent(info.klass)).fields;
+    var rest = Object.keys(base).filter(function (name) { return !known[name]; });
+    var press = resolveCubeBridgeMethod({ namespace: 'UnityEngine.UI', className: 'Button',
+        imageName: 'UnityEngine.UI.dll', methodName: 'Press', argCount: 0 });
+    press.fn = new NativeFunction(press.ptr, 'void', ['pointer', 'pointer']);
+    g_liteIssuePopup = { owner: owner, ownerName: cstr(il2cpp.classGetName(owner)), dict: dict, fields: f,
+        data: rest.length === 1 ? base[rest[0]] : null, press: press };
+    return g_liteIssuePopup;
+}
+
+function liteComponentVisible(component) {
+    if (isBadPtr(component)) return false;
+    var u = tbhUnityGo();
+    var go = u.componentGameObject.fn(component, u.componentGameObject.mi);
+    return !isBadPtr(go) && !!u.gameObjectActiveInHierarchy.fn(go, u.gameObjectActiveInHierarchy.mi);
+}
+
+// 参数对象里的第 3 个开关：确认按钮不是“关掉提示”，而是接不上服务器后的退出处理。
+// 布局对不上就返回 false，只靠“前往 Steam 公告”按钮判断。
+function liteIssueQuitFlag(popup, dataOffset) {
+    if (dataOffset == null) return false;
+    var data = popup.add(dataOffset).readPointer();
+    if (isBadPtr(data)) return false;
+    var f = runtimeClassFields(il2cpp.objectGetClass(data)).fields;
+    var at = Object.keys(f).map(function (name) { return f[name]; }).sort(function (a, b) { return a - b; });
+    return at.join() === '16,17,18,24,32' && data.add(18).readU8() !== 0;
+}
+
+function liteIssuePopupRead(res) {
+    var lay = liteIssuePopupLayout();
+    var manager = findStaticSingleton(lay.owner, lay.ownerName);
+    if (isBadPtr(manager)) return res;                 // 游戏还在启动
+    var dict = manager.add(lay.dict).readPointer();
+    if (isBadPtr(dict)) return res;
+    var entries = dict.add(0x18).readPointer(), count = dict.add(0x20).readS32(), popup = ptr(0);
+    if (isBadPtr(entries) || count < 0 || count > 512) return res;
+    for (var i = 0; i < count; i++) {
+        var value = entries.add(0x20 + i * 24 + 16).readPointer();
+        if (!isBadPtr(value) && managedType(value) === 'TaskbarHero.ServerIssuePopup') { popup = value; break; }
+    }
+    if (!liteComponentVisible(popup)) return res;      // 没弹过，或已经关上
+    res.active = true;
+    try {
+        var t = popup.add(lay.fields._noticeText).readPointer();
+        var to = isBadPtr(t) ? null : liteFieldOffsetUp(t, 'm_text');
+        if (to != null) res.text = String(il2cppString(t.add(to).readPointer()) || '').replace(/\s+/g, ' ').trim();
+    } catch (e) {}
+    var toggle = popup.add(lay.fields._checkButton).readPointer();
+    res.visibleButton = liteComponentVisible(toggle);
+    if (res.visibleButton) {
+        var bo = liteFieldOffsetUp(toggle, 'button');
+        if (bo != null) res.button = toggle.add(bo).readPointer();
+        res.fatal = liteIssueQuitFlag(popup, lay.data) ||
+            liteComponentVisible(popup.add(lay.fields._steamNoticeLinkButton).readPointer());
+    }
+    return res;
+}
+
 function liteServerPopupRead() {
-    var res = { active: false, visibleButton: false, text: '', button: ptr(0) };
+    var res = { active: false, visibleButton: false, fatal: false, text: '', button: ptr(0) };
     var mi = classInfo('TaskbarHero', 'UIManager');
+    if (mi.fields.Ui_Popup == null) return liteIssuePopupRead(res);
     var manager = findStaticSingleton(mi.klass, 'TaskbarHero.UIManager');
-    if (isBadPtr(manager) || mi.fields.Ui_Popup == null) return res;
+    if (isBadPtr(manager)) return res;
     var popup = manager.add(mi.fields.Ui_Popup).readPointer();
     if (isBadPtr(popup)) return res;
     if (!g_liteSrvPopup.offsets) {
@@ -1364,16 +1550,18 @@ rpc.exports.liteserverpopup = function (pressOk) {
     catch (e) { return JSON.stringify({ active: false, error: chineseError(e) }); }
     if (!res.active) {
         if (s.since) channelLog('自动周期', '服务器错误提示已经关掉了。');
-        s.since = 0; s.presses = 0; s.text = '';
+        s.since = 0; s.presses = 0; s.text = ''; s.fatal = false;
         return JSON.stringify({ active: false });
     }
-    if (!s.since) {
-        s.since = now; s.presses = 0; s.text = res.text;
+    // “正在重试”变成“接不上了”时重新计时、再记一次
+    if (!s.since || (res.fatal && !s.fatal)) {
+        s.since = now; s.presses = 0; s.text = res.text; s.fatal = !!res.fatal;
         channelLog('自动周期', '游戏弹出服务器错误提示：' + (res.text || '（读不到文字）') +
-            (res.visibleButton ? '' : '。这种提示没有确认按钮，游戏已经停住'));
+            (res.fatal ? '。已经接不上服务器，要重开游戏' :
+                res.visibleButton ? '' : '。这种提示没有确认按钮，游戏已经停住'));
     }
     s.visible = res.visibleButton;
-    if (pressOk && res.visibleButton && !isBadPtr(res.button) && s.presses < 3 &&
+    if (pressOk && !res.fatal && res.visibleButton && !isBadPtr(res.button) && s.presses < 3 &&
             now - s.since >= 3000 && now - s.lastPressAt >= 10000) {
         s.presses++;
         s.lastPressAt = now;
@@ -1381,12 +1569,16 @@ rpc.exports.liteserverpopup = function (pressOk) {
         channelLog('自动周期', '点服务器错误提示的确认按钮（第 ' + s.presses + ' 次）。');
     }
     return JSON.stringify({ active: true, ageMs: now - s.since, visibleButton: res.visibleButton,
-        presses: s.presses, text: s.text });
+        fatal: s.fatal, presses: s.presses, text: s.text });
 };
 
 function liteProcessServerPopupOk(item) {
     var res = liteServerPopupRead();
-    if (!res.active || !res.visibleButton || isBadPtr(res.button)) return;
+    if (!res.active || res.fatal || !res.visibleButton || isBadPtr(res.button)) return;
+    if (g_liteIssuePopup) {
+        g_liteIssuePopup.press.fn(res.button, g_liteIssuePopup.press.mi);
+        return;
+    }
     dispatchCurrentTradeButton(resolveCurrentTradeBridge(), res.button, '服务器错误提示确认');
 }
 
@@ -1636,6 +1828,307 @@ liteProcessCraft = function () {
 '''
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-17 游戏更新（GameAssembly.dll 载入大小 127385600）兼容。
+# 混淆名整体换了一套，还加了同签名的假方法。这里只适配自动开箱、自动存仓（含材料箱）；
+# 合成、腐蚀、制作、交易船、自动地图在新版里先强制关闭，等逐个核对后再放开。
+# 旧版（114753536）走原来的名字，不受影响。
+NEW_BUILD_JS = r"""
+var TBH_NEW_BUILD_SIZE = 127385600;
+function tbhNewBuild() { try { return GA.size === TBH_NEW_BUILD_SIZE; } catch (e) { return false; } }
+var TBH_NEW_NAMES = {
+    sj: 'tc', '<>9__19_0': '<>9__21_0', vq: 'xl', binj: 'bwpf', zc: 'bco',
+    bjkb: 'bxtt', bjkf: 'bxty', bjkg: 'bxtz', bknd: 'cdhr', bknf: 'cdht', bkmy: 'cdhm',
+    xp: 'zu', vs: 'xo', lel: 'nlr', bike: 'bwll', bikg: 'bwln', bikk: 'bwlr',
+    bjcd: 'bxfw', blby: 'cege', birr: 'bwtf', biry: 'bwtm', vu: 'xr',
+    jjt: 'lgq', jjk: 'lfg', jmg: 'ljx', jiw: 'len',
+    xi: 'zn', bizd: 'bxcu', bizp: 'bxdg', bizo: 'bxdf', bizw: 'bxdo', bgoq: 'btkf', bksa: 'cdsx',
+    iko: 'jtd', iku: 'jte'
+};
+var TBH_NEW_TYPES = { "xo.StageCache": "zt.StageCache" };
+function tbhType(t) { return tbhNewBuild() && TBH_NEW_TYPES.hasOwnProperty(t) ? TBH_NEW_TYPES[t] : t; }
+var TBH_NEW_STAGE = {
+    validateEnter: { rva: 0xb8de20, className: 'zn', methodName: 'ndq', argCount: 1 },
+    enterStage: { rva: 0xb8e200, className: 'zn', methodName: 'nds', argCount: 2 },
+    validatePlague: { rva: 0xb8df80, className: 'zn', methodName: 'ndr', argCount: 1 },
+    returnScene: { rva: 0xb8f7a0, className: 'zn', methodName: 'nee', argCount: 2 }
+};
+function tbhName(n) { return tbhNewBuild() && TBH_NEW_NAMES.hasOwnProperty(n) ? TBH_NEW_NAMES[n] : n; }
+function tbhExchangeOwner() {
+    return tbhNewBuild() ? classInfo('TaskbarHero', 'SteamInventoryAdapter') : classInfo('', 'zw');
+}
+var TBH_NEW_ANCHORS = [
+    {ns:'', owner:'tc', name:'kcx', argc:2, rva:0x9f71e0, result:'System.Void'},
+    {ns:'TaskbarHero.UI', owner:'StageBox', name:'yjl', argc:1, rva:0x1084210, result:'System.Void'},
+    {ns:'', owner:'xy', name:'mbu', argc:0, rva:0xb376c0, result:'System.Boolean'}
+];
+var TBH_NEW_MOVE_REQUEST = {rva:0x9f71e0, className:'tc', methodName:'kcx', argCount:2};
+var TBH_NEW_DEPOSIT_ALL = {rva:0x9fa3b0, className:'tc', methodName:'kdn', argCount:2};
+// 新版魔方接口（Cube 全是静态方法），按声明顺序和签名逐个核对过
+var TBH_NEW_SYNTHESIS = {
+    selectRecipe: { rva: 0xa70bf0, methodName: 'lhl', argCount: 1 },
+    selectSpecificRecipe: { rva: 0xa70e80, methodName: 'lhm', argCount: 1 },
+    selectSynthesisType: { rva: 0xa6f000, methodName: 'lgs', argCount: 1 },
+    reset: { rva: 0xa83f70, methodName: 'lmf', argCount: 0 },
+    addSlot: { rva: 0xa7a700, methodName: 'lkb', argCount: 2 },
+    executeBackend: { rva: 0xa7d460, methodName: 'lkn', argCount: 0 },
+    triggerRecipe: { rva: 0xa75bb0, methodName: 'liv', argCount: 1 },
+    refreshRecipe: { rva: 0xa726c0, methodName: 'lhx', argCount: 1 },
+    busy: { rva: 0xa6add0, methodName: 'leo', argCount: 0 },
+    getSlotList: { rva: 0xa6ad30, methodName: 'lem', argCount: 0 },
+    getSlotUid: { rva: 0xbcd140, namespace: 'TaskbarHero', className: 'CubeInData', methodName: 'nmg', argCount: 0 },
+    getSlotItem: { rva: 0xa7a9a0, methodName: 'lkc', argCount: 2 },
+    getItemUid: { rva: 0xb06210, className: 'xo', methodName: 'lvn', argCount: 0 },
+    getItemTier: { rva: 0xb063e0, className: 'xo', methodName: 'lvy', argCount: 0 }
+};
+var g_tbhSynthesisRowsApplied = false;
+function tbhApplyNewSynthesisRows() {
+    if (g_tbhSynthesisRowsApplied || !tbhNewBuild()) return;
+    g_tbhSynthesisRowsApplied = true;
+    Object.keys(TBH_NEW_SYNTHESIS).forEach(function (k) { SYNTHESIS_BRIDGE_CURRENT[k] = TBH_NEW_SYNTHESIS[k]; });
+}
+// 新版 TriggerCurrentRecipeLogic 多了一个 bool（是否拦截自动连发中的触发），传 false 只看魔方忙不忙
+function tbhWrapTrigger(triggerRecipe) {
+    var raw = new NativeFunction(triggerRecipe.ptr, 'uint8', ['int', 'pointer']);
+    return function (mi) { raw(0, mi); };
+}
+// 新版污染值：PlaguelandsController.bwtm(yf) +0x10 是 ObscuredLong，用游戏自己的解密函数读
+var TBH_NEW_OBSCURED_LONG_DECRYPT = 0x78d9b0;
+// 新版：魔方窗口是否开着（只用 Unity 自带接口，按名字找，不校验 RVA）
+var g_tbhUnityGo = null;
+function tbhUnityGo() {
+    if (g_tbhUnityGo) return g_tbhUnityGo;
+    var go = resolveCubeBridgeMethod({ namespace: 'UnityEngine', className: 'Component', imageName: 'UnityEngine.CoreModule.dll', methodName: 'get_gameObject', argCount: 0 });
+    var act = resolveCubeBridgeMethod({ namespace: 'UnityEngine', className: 'GameObject', imageName: 'UnityEngine.CoreModule.dll', methodName: 'get_activeInHierarchy', argCount: 0 });
+    go.fn = new NativeFunction(go.ptr, 'pointer', ['pointer', 'pointer']);
+    act.fn = new NativeFunction(act.ptr, 'bool', ['pointer', 'pointer']);
+    g_tbhUnityGo = { componentGameObject: go, gameObjectActiveInHierarchy: act };
+    return g_tbhUnityGo;
+}
+function tbhCubeStaticPtr(name) {
+    var info = runtimeClassFields(findClassByEnumeratedName('', 'Cube'));
+    var fi = info.fieldInfos[tbhName(name)];
+    if (!fi) throw new Error('魔方字段 ' + tbhName(name) + ' 未找到');
+    var st = Memory.alloc(Process.pointerSize); st.writePointer(ptr(0));
+    il2cpp.fieldStaticGetValue(fi, st);
+    return st.readPointer();
+}
+function tbhNewPollutionReader() {
+    var decrypt = new NativeFunction(GA.base.add(TBH_NEW_OBSCURED_LONG_DECRYPT), 'int64', ['pointer', 'pointer']);
+    return {
+        mi: ptr(0),
+        fn: function (progress) {
+            var copy = Memory.alloc(0x20);
+            Memory.copy(copy, progress.add(0x10), 0x20);
+            return decrypt(copy, ptr(0));
+        }
+    };
+}
+"""
+
+NEW_BUILD_FOOTER = r"""
+// [新版兼容] 新版只放开自动开箱和自动存仓，其余功能先关掉
+var tbhCompatStartLoop = typeof startLoop === 'function' ? startLoop : null;
+var g_tbhCompatLogged = false;
+if (tbhCompatStartLoop) startLoop = function (configJson) {
+    if (!tbhNewBuild()) return tbhCompatStartLoop.apply(this, arguments);
+    var cfg = {};
+    try { cfg = JSON.parse(configJson || '{}'); } catch (e) { cfg = {}; }
+    var off = [];
+    [['autoTradeShip', '自动交易船']
+    ].forEach(function (row) {
+        if (cfg[row[0]] === true) off.push(row[1]);
+        cfg[row[0]] = false;
+    });
+    if (!g_tbhCompatLogged) {
+        g_tbhCompatLogged = true;
+        channelLog('版本适配', '游戏已更新（GameAssembly ' + GA.size + '），新版已适配自动开箱、自动存仓、自动合成、自动腐蚀、自动制作、自动地图' +
+            (off.length ? '；暂时关闭：' + off.join('、') : '') + '。');
+    }
+    return tbhCompatStartLoop.call(this, JSON.stringify(cfg));
+};
+"""
+
+
+def patch_new_build(src):
+    def rep(old, new, count=1):
+        nonlocal src
+        n = src.count(old)
+        if n != count:
+            raise SystemExit('新版补丁定位失败（出现 %d 次，期望 %d 次）：%r' % (n, count, old[:80]))
+        src = src.replace(old, new)
+
+    # 版本校验：两个版本都认，新版用新的接口指纹
+    rep('    if (GA.size !== GAME_ASSEMBLY_VERIFIED_SIZE) {',
+        '    if (GA.size !== GAME_ASSEMBLY_VERIFIED_SIZE && !tbhNewBuild()) {')
+    rep('    anchors.forEach(function (anchor) {',
+        '    if (tbhNewBuild()) anchors = TBH_NEW_ANCHORS;\n    anchors.forEach(function (anchor) {')
+    # 物品移动管理器 sj -> tc
+    rep("resolveCubeBridgeMethod(AUTO_DEPOSIT_BRIDGE_CURRENT.moveRequest)",
+        "resolveCubeBridgeMethod(tbhNewBuild() ? TBH_NEW_MOVE_REQUEST : AUTO_DEPOSIT_BRIDGE_CURRENT.moveRequest)")
+    rep("classInfo('', 'sj')", "classInfo('', tbhName('sj'))", src.count("classInfo('', 'sj')"))
+    rep(".klass, 'sj')", ".klass, tbhName('sj'))", src.count(".klass, 'sj')"))
+    rep("var moveManagerType = bridge.current ? 'sj' : 'ra';",
+        "var moveManagerType = bridge.current ? tbhName('sj') : 'ra';")
+    rep("==='sj.<>c') {closureClass=candidate;break;}",
+        "===tbhName('sj')+'.<>c') {closureClass=candidate;break;}")
+    rep("field=fields.fieldInfos['<>9__19_0'];", "field=fields.fieldInfos[tbhName('<>9__19_0')];")
+    # 一键存入（材料箱清扫用）tc.kdn；新版没有可靠的翻页接口，满包按页清仓关掉，靠逐件存仓
+    rep('    var depositAll = resolveCubeBridgeMethod(profile.depositAll);\n'
+        '    var switchPage = resolveCubeBridgeMethod(profile.switchPage);\n'
+        '    if (profile === FULL_BACKPACK_DEPOSIT_BRIDGE_CURRENT) {',
+        '    var tbhNb = tbhNewBuild() && profile === FULL_BACKPACK_DEPOSIT_BRIDGE_CURRENT;\n'
+        '    var depositAll = resolveCubeBridgeMethod(tbhNb ? TBH_NEW_DEPOSIT_ALL : profile.depositAll);\n'
+        '    var switchPage = tbhNb ? null : resolveCubeBridgeMethod(profile.switchPage);\n'
+        "    if (tbhNb) verifyManagedMethodShape('tc.kdn', depositAll, 'System.Void', ['ESlotType', 'ESlotType']);\n"
+        '    else if (profile === FULL_BACKPACK_DEPOSIT_BRIDGE_CURRENT) {')
+    rep("    switchPage.fn = new NativeFunction(switchPage.ptr, 'void', ['pointer', 'int', 'pointer']);",
+        "    if (switchPage) switchPage.fn = new NativeFunction(switchPage.ptr, 'void', ['pointer', 'int', 'pointer']);")
+    rep("        if (!counts.backpackFull) return '';",
+        "        if (!counts.backpackFull || tbhNewBuild()) return '';")
+    # 箱子数据 vq.binj -> xl.bwpf
+    rep("findClassByEnumeratedName('', 'vq')", "findClassByEnumeratedName('', tbhName('vq'))")
+    rep("if (name === 'binj') preferred = field;", "if (name === tbhName('binj')) preferred = field;")
+    # 开箱忙碌字段（StageBox）
+    for f in ('bknd', 'bknf', 'bkmy'):
+        rep('fields.%s ' % f, "fields[tbhName('%s')] " % f, src.count('fields.%s ' % f))
+        rep('fields.%s)' % f, "fields[tbhName('%s')])" % f, src.count('fields.%s)' % f))
+    # 交换收据 zw/zc -> SteamInventoryAdapter/bco
+    rep("classInfo('', 'zw')", "tbhExchangeOwner()", src.count("classInfo('', 'zw')"))
+    rep("classInfo('', 'zc')", "classInfo('', tbhName('zc'))", src.count("classInfo('', 'zc')"))
+    rep("!== 'zc'", "!== tbhName('zc')")
+    rep("=== 'zc'", "=== tbhName('zc')")
+    for f in ('bjkb', 'bjkf', 'bjkg'):
+        rep('state.fields.%s' % f, "state.fields[tbhName('%s')]" % f, src.count('state.fields.%s' % f))
+    # 已解锁仓库页数 Stash.lau -> Stash.nhw
+    rep("        var method = resolveCubeBridgeMethod(LITE_STASH_PAGES);\n"
+        "        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);",
+        "        var method = resolveCubeBridgeMethod(tbhNewBuild()\n"
+        "            ? { rva: 0xbd3480, className: 'Stash', methodName: 'nhw', argCount: 0 } : LITE_STASH_PAGES);\n"
+        "        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);")
+    # 材料箱开关 wb.kbz -> xy.mbu（新版有同签名的假方法，按地址核对）
+    rep("    var wb = findClassByEnumeratedName('', 'wb');\n"
+        "    if (isBadPtr(wb)) throw new Error('材料箱管理类未找到');\n"
+        "    var mi = il2cpp.classGetMethod(wb, Memory.allocUtf8String('kbz'), 0);\n"
+        "    if (isBadPtr(mi)) throw new Error('材料箱开关接口未找到');",
+        "    var wb = findClassByEnumeratedName('', tbhNewBuild() ? 'xy' : 'wb');\n"
+        "    if (isBadPtr(wb)) throw new Error('材料箱管理类未找到');\n"
+        "    var mi = il2cpp.classGetMethod(wb, Memory.allocUtf8String(tbhNewBuild() ? 'mbu' : 'kbz'), 0);\n"
+        "    if (isBadPtr(mi)) throw new Error('材料箱开关接口未找到');\n"
+        "    if (tbhNewBuild() && !methodPtr(mi).equals(B.add(0xb376c0))) throw new Error('材料箱开关接口地址不对');")
+    # ===== 合成（魔方）=====
+    rep("    if (g_synthesisBridgeResolved) return g_synthesisBridgeResolved;\n    var profile = synthesisBridgeProfile();",
+        "    if (g_synthesisBridgeResolved) return g_synthesisBridgeResolved;\n    tbhApplyNewSynthesisRows();\n    var profile = synthesisBridgeProfile();")
+    rep("verifyManagedMethodShape('Cube.jkj', selectSpecificRecipe, 'System.Boolean', ['xp']);",
+        "verifyManagedMethodShape('Cube.jkj', selectSpecificRecipe, 'System.Boolean', [tbhName('xp')]);")
+    rep("verifyManagedMethodShape('Cube.jle', triggerRecipe, 'Cysharp.Threading.Tasks.UniTaskVoid', []);",
+        "verifyManagedMethodShape('Cube.jle', triggerRecipe, 'Cysharp.Threading.Tasks.UniTaskVoid', tbhNewBuild() ? ['System.Boolean'] : []);")
+    rep("verifyManagedMethodShape('Cube.jml', getSlotItem, 'vs', ['ESlotType', 'System.Int32']);",
+        "verifyManagedMethodShape('Cube.jml', getSlotItem, tbhName('vs'), ['ESlotType', 'System.Int32']);")
+    rep("                'Cysharp.Threading.Tasks.UniTaskVoid' || il2cpp.methodGetParamCount(triggerRecipe.mi) !== 0)",
+        "                'Cysharp.Threading.Tasks.UniTaskVoid' || il2cpp.methodGetParamCount(triggerRecipe.mi) !== (tbhNewBuild() ? 1 : 0))")
+    rep("        triggerRecipe.fn = new NativeFunction(triggerRecipe.ptr, 'void', ['pointer']);",
+        "        triggerRecipe.fn = tbhNewBuild() ? tbhWrapTrigger(triggerRecipe) : new NativeFunction(triggerRecipe.ptr, 'void', ['pointer']);")
+    rep("    var recipe = staticData.add(bridge.current ? 0x128 : 0x140).readPointer();\n"
+        "    var actualType = staticData.add(bridge.current ? 0x244 : 0x254).readS32();",
+        "    var recipe = staticData.add(bridge.current ? (tbhNewBuild() ? 0x1d8 : 0x128) : 0x140).readPointer();\n"
+        "    var actualType = staticData.add(bridge.current ? (tbhNewBuild() ? 0x300 : 0x244) : 0x254).readS32();")
+    rep("findMethodInfoByClassMethod('', 'xp', 'lel')", "findMethodInfoByClassMethod('', tbhName('xp'), tbhName('lel'))")
+    rep("runtimeClassFields(cubeClass).fields.bike;", "runtimeClassFields(cubeClass).fields[tbhName('bike')];")
+    rep("runtimeClassFields(il2cpp.methodGetClass(bridge.selectRecipe.mi)).fields.bikk;",
+        "runtimeClassFields(il2cpp.methodGetClass(bridge.selectRecipe.mi)).fields[tbhName('bikk')];")
+    rep("runtimeClassFields(il2cpp.objectGetClass(model)).fields.bjcd;",
+        "runtimeClassFields(il2cpp.objectGetClass(model)).fields[tbhName('bjcd')];")
+    rep("runtimeClassFields(il2cpp.objectGetClass(subRecipe)).fields.blby;",
+        "runtimeClassFields(il2cpp.objectGetClass(subRecipe)).fields[tbhName('blby')];")
+    # ===== 腐蚀 =====
+    rep("    bridge.busy = method('', 'Cube', 'jix', 0x962470, 'bool', ['pointer']);",
+        "    bridge.busy = tbhNewBuild() ? method('', 'Cube', 'leo', 0xa6add0, 'bool', ['pointer']) :\n"
+        "        method('', 'Cube', 'jix', 0x962470, 'bool', ['pointer']);")
+    rep("'CorrosionFunctionResult', 'Initialize', 0xaaafd0,", "'CorrosionFunctionResult', 'Initialize', tbhNewBuild() ? 0xc398b0 : 0xaaafd0,")
+    rep("'CorrosionFunctionResult', 'get_IsSuccess', 0xaab660,", "'CorrosionFunctionResult', 'get_IsSuccess', tbhNewBuild() ? 0xc39f40 : 0xaab660,")
+    rep("'CorrosionFunctionResult', 'get_Error', 0xaaac80,", "'CorrosionFunctionResult', 'get_Error', tbhNewBuild() ? 0xc1de70 : 0xaaac80,")
+    rep("'CorrosionFunctionResult', 'get_PollutionValue', 0xaab690,", "'CorrosionFunctionResult', 'get_PollutionValue', tbhNewBuild() ? 0x858890 : 0xaab690,")
+    rep("    bridge.progress = method('', 'wh', 'khk', 0xa36230, 'int64', ['pointer', 'pointer']);\n"
+        "    bridge.recipeType = method('', 'xp', 'lel', 0xa86a40, 'int', ['pointer', 'pointer']);",
+        "    bridge.progress = tbhNewBuild() ? tbhNewPollutionReader() : method('', 'wh', 'khk', 0xa36230, 'int64', ['pointer', 'pointer']);\n"
+        "    bridge.recipeType = tbhNewBuild() ? method('', 'zu', 'nlr', 0xbe19f0, 'int', ['pointer', 'pointer']) :\n"
+        "        method('', 'xp', 'lel', 0xa86a40, 'int', ['pointer', 'pointer']);")
+    rep("    var controllerField = fields.birr;", "    var controllerField = fields[tbhName('birr')];")
+    rep("    var progressField = controllerFields.biry;", "    var progressField = controllerFields[tbhName('biry')];")
+    # 后台选腐蚀配方：新版配方目录 bwln / 当前配方 bwlr
+    rep("    if (info.fields.bikg !== 0x108 || info.fields.bikk !== 0x128 ||",
+        "    if (info.fields[tbhName('bikg')] !== (tbhNewBuild() ? 0x1b8 : 0x108) ||\n"
+        "            info.fields[tbhName('bikk')] !== (tbhNewBuild() ? 0x1d8 : 0x128) ||")
+    n = src.count("info.fieldInfos.bikg")
+    rep("info.fieldInfos.bikg", "info.fieldInfos[tbhName('bikg')]", n)
+    n = src.count("info.fieldInfos.bikk")
+    rep("info.fieldInfos.bikk", "info.fieldInfos[tbhName('bikk')]", n)
+    rep("                'System.Collections.Generic.Dictionary<TaskbarHero.Data.ERecipeType,xp>' ||",
+        "                'System.Collections.Generic.Dictionary<TaskbarHero.Data.ERecipeType,' + tbhName('xp') + '>' ||")
+    rep("info.fieldInfos[tbhName('bikk')]))) !== 'xp') {", "info.fieldInfos[tbhName('bikk')]))) !== tbhName('xp')) {")
+    rep("managedType(recipeRow.value) !== 'xp') {", "managedType(recipeRow.value) !== tbhName('xp')) {")
+
+    # 魔方窗口让开：新版不走交易船桥，也不走制作桥
+    rep("    var ui = resolveSynthesisCubeUi();\n    var bridge = resolveCurrentTradeBridge();",
+        "    var ui = resolveSynthesisCubeUi();\n    var bridge = (typeof tbhNewBuild === 'function' && tbhNewBuild()) ? tbhUnityGo() : resolveCurrentTradeBridge();")
+    rep("    return String(liteCraftStatic('bikk')) + '|' + (readCubeSlotUids(resolveSynthesisBridge()) || []).join(',');",
+        "    return String((typeof tbhNewBuild === 'function' && tbhNewBuild()) ? tbhCubeStaticPtr('bikk') : liteCraftStatic('bikk')) + '|' + (readCubeSlotUids(resolveSynthesisBridge()) || []).join(',');")
+
+    # 运行时物品字典：新版在 xr 的静态 Dictionary<UInt64, zt.xr.xo>
+    rep("    var k = findClassByEnumeratedName('', 'vu');", "    var k = findClassByEnumeratedName('', tbhName('vu'));")
+    rep("            if (typeName.indexOf('Dictionary<System.UInt64,xo.vu.vs>') !== -1) {",
+        "            if (typeName.indexOf(tbhNewBuild() ? 'Dictionary<System.UInt64,zt.xr.xo>' : 'Dictionary<System.UInt64,xo.vu.vs>') !== -1) {")
+
+    # ===== 自动制作 =====
+    rep("    ['bike', 'bikk'].forEach(function (n) { if (!info.fieldInfos[n]) throw new Error('魔方配方字段 ' + n + ' 未找到'); });",
+        "    ['bike', 'bikk'].forEach(function (n) { if (!info.fieldInfos[tbhName(n)]) throw new Error('魔方配方字段 ' + tbhName(n) + ' 未找到'); });")
+    rep("        var mi = il2cpp.classGetMethod(cube, Memory.allocUtf8String(name), args);",
+        "        name = tbhName(name);\n        var mi = il2cpp.classGetMethod(cube, Memory.allocUtf8String(name), args);")
+    rep("    il2cpp.fieldStaticGetValue(c.info.fieldInfos[name], st);", "    il2cpp.fieldStaticGetValue(c.info.fieldInfos[tbhName(name)], st);")
+    rep("        if (isBadPtr(xp) || managedType(xp) !== 'xp') return;", "        if (isBadPtr(xp) || managedType(xp) !== tbhName('xp')) return;")
+    # ===== 地图 / 关卡 =====
+    rep("    if (fields.fields.bizp !== 0xa8 ||", "    if (fields.fields.bizp !== (tbhNewBuild() ? 0x120 : 0xa8) ||")
+    rep("fields.bizd !== 0x38)", "fields.bizd !== (tbhNewBuild() ? 0xb0 : 0x38))", src.count("fields.bizd !== 0x38)"))
+    rep("    if (fields.bizo !== 0xa4)", "    if (fields.bizo !== (tbhNewBuild() ? 0x11c : 0xa4))")
+    rep("            soulStoneItemKey: value(['SoulStoneItemKey'], 0x94),\n            soulStoneAmount: value(['SoulStoneAmount'], 0x98)",
+        "            soulStoneItemKey: tbhNewBuild() ? (Number(il2cppString(stageInfoPtr.add(0x98).readPointer())) || 0) : value(['SoulStoneItemKey'], 0x94),\n"
+        "            soulStoneAmount: value(['SoulStoneAmount'], tbhNewBuild() ? 0xa0 : 0x98)")
+    rep("    if (g_autoBossStageBridgeResolved) return g_autoBossStageBridgeResolved;\n    if (synthesisBridgeProfile() === SYNTHESIS_BRIDGE_CURRENT) {",
+        "    if (g_autoBossStageBridgeResolved) return g_autoBossStageBridgeResolved;\n"
+        "    if (tbhNewBuild()) Object.keys(TBH_NEW_STAGE).forEach(function (k) { AUTO_BOSS_STAGE_BRIDGE_CURRENT[k] = TBH_NEW_STAGE[k]; });\n"
+        "    if (synthesisBridgeProfile() === SYNTHESIS_BRIDGE_CURRENT) {")
+    rep("    var row = resolveCubeBridgeMethod({className:'xi', methodName:'kvw', argCount:3, rva:0xa4f080});",
+        "    var row = resolveCubeBridgeMethod(tbhNewBuild() ? {className:'zn', methodName:'ncg', argCount:3, rva:0xb897b0} :\n"
+        "        {className:'xi', methodName:'kvw', argCount:3, rva:0xa4f080});")
+    rep("            params[2] !== 'System.Boolean' || resultType !== 'System.Void') {",
+        "            params[2] !== 'System.Boolean' || resultType !== (tbhNewBuild() ? 'Cysharp.Threading.Tasks.UniTaskVoid' : 'System.Void')) {")
+    import re as _re
+    src = src.replace("findClassByEnumeratedName('', 'xi')", "findClassByEnumeratedName('', tbhName('xi'))")
+    src = src.replace("'xo.StageCache'", "tbhType('xo.StageCache')")
+    src = _re.sub(r"\.(bizd|bizp|bizo|bizw|bgoq|bksa|bgwe)(?=[\s;),\]!=.|&?])", r"[tbhName('\1')]", src)
+    src = _re.sub(r"'(bizw|bksa|bgoq)'", r"tbhName('\1')", src)
+
+    # StageNode：手动选关 iko -> jtd，入场回调 iku -> jte
+    rep("        methodName: 'iko', argCount: 0, rva: 0x8fe860});",
+        "        methodName: tbhName('iko'), argCount: 0, rva: tbhNewBuild() ? 0x9e0f60 : 0x8fe860});")
+    rep("findMethodInfo('TaskbarHero', 'StageNode', 'iku', 1);", "findMethodInfo('TaskbarHero', 'StageNode', tbhName('iku'), 1);")
+    rep("cstr(il2cpp.methodGetName(currentCallbackMethod)) !== 'iku' ||", "cstr(il2cpp.methodGetName(currentCallbackMethod)) !== tbhName('iku') ||")
+
+    # 新版 StageManager 不再持有当前关卡缓存，改读 zn.bxdg。2026-12-20 实测：人在瘟疫 20 层时 bxdg 就是那一关，
+    # 而 bxde 是“正要去的关卡”，进去后变回 -1；原先读 bxde，人在瘟疫也当成在普通图，反复去点传送门、等到超时
+    rep("function activeStageManagerStageInfo() {\n    if (synthesisBridgeProfile() !== SYNTHESIS_BRIDGE_CURRENT) return null;\n",
+        "function activeStageManagerStageInfo() {\n    if (synthesisBridgeProfile() !== SYNTHESIS_BRIDGE_CURRENT) return null;\n"
+        "    if (tbhNewBuild()) {\n"
+        "        var tbhStage = null;\n"
+        "        try { tbhStage = readAutoBossStageInfo(currentStageCachePointer()); } catch (e) {}\n"
+        "        if (tbhStage) tbhStage.mapSource = 'zn.bxdg';\n"
+        "        return tbhStage;\n"
+        "    }\n")
+
+    return src
+
+
 def patch(src):
     def rep(old, new, count=1):
         nonlocal src
@@ -1709,7 +2202,8 @@ def patch(src):
         '    g_cycleNextDueAt = Date.now() + scheduledDelay;')
     rep('g_boxSweepActive ? 2000 : g_boxScanIntervalMs',
         'g_boxSweepActive ? 2000 : g_boxScanIntervalMs + liteScanJitter()')
-    return GATE_JS + '\n' + src + '\n' + FOOTER_JS
+    out = GATE_JS + '\n' + NEW_BUILD_JS + '\n' + src + '\n' + FOOTER_JS + '\n' + NEW_BUILD_FOOTER
+    return patch_new_build(out)
 
 
 def main():

@@ -19,7 +19,7 @@ import frida
 import steam_cloud
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.2'
+VERSION = '1.0.7'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -28,10 +28,12 @@ APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__
 RES_DIR = getattr(sys, '_MEIPASS', APP_DIR)
 JS_PATH = os.path.join(RES_DIR, 'tbh_butler.js')
 ITEMS_PATH = os.path.join(RES_DIR, 'items.json')
+NEW_ITEMS_PATH = os.path.join(RES_DIR, 'items_new.json')   # 1.1.5 新增的物品，名字从游戏里读的
 CONFIG_PATH = os.path.join(APP_DIR, 'tbh_butler_config.json')
 LOG_PATH = os.path.join(APP_DIR, 'tbh_butler.log')
 HISTORY_NAME = 'auto_synthesis_history.jsonl'
 RARE_NAME = 'auto_synthesis_rare_drops.jsonl'
+CRAFTED_NAME = 'tbh_butler_crafted.jsonl'
 
 GRADES = ['普通', '罕见', '稀有', '传奇', '不朽', '至宝', '超凡', '天界', '神圣', '宇宙']
 RARE_GRADES = {'超凡', '天界', '神圣', '宇宙'}
@@ -64,6 +66,9 @@ DEFAULTS = {
     'autoCorrosion': True,
     'autoCraft': False,
     'craftMaxGrade': 2,
+    'craftFrozenOrb': True,
+    'craftAbundance': True,
+    'craftAbundanceDifficulty': 3,
     'corrosionCategoryRules': {
         'equipment': {'enabled': True, 'maxGrade': 6},
         'accessory': {'enabled': True, 'maxGrade': 4},
@@ -181,6 +186,48 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_PATH)
 
 
+FROZEN_ORB_KEYS = (140003, 140004, 425041)   # 皮革、铜块、至宝冰冻法球（能上市场的那种）
+
+
+# 灵魂石：(种类, 普通难度的物品键)，同种类按 普通、噩梦、地狱、折磨 依次加 1
+STONE_KINDS = [('灵魂石', 190001), ('被污染的灵魂石', 190101), ('空灵魂石', 191001), ('丰饶灵魂石', 191201),
+               ('镀金灵魂石', 191301), ('灵魂石（不可交易）', 195001), ('被污染的（不可交易）', 195101),
+               ('丰饶（不可交易）', 195201), ('镀金（不可交易）', 195301)]
+STONE_SHARD_KEY = 191101
+STONE_SHARD_NEED = (2, 3, 4, 5)   # 做一个丰饶灵魂石要的碎片，按难度
+
+
+def load_items():
+    """{物品键: [名字, 类别, 品级]}，原版的表加上新版游戏新增的。"""
+    items = {}
+    for path in (ITEMS_PATH, NEW_ITEMS_PATH):
+        try:
+            with open(path, encoding='utf-8') as f:
+                items.update(json.load(f))
+        except Exception:
+            pass
+    return items
+
+
+def load_new_item_keys():
+    try:
+        with open(NEW_ITEMS_PATH, encoding='utf-8') as f:
+            return list(json.load(f))
+    except Exception:
+        return []
+
+
+def stone_material_text(own, difficulty):
+    """手上的材料还能做几个丰饶灵魂石，不够时说差什么。"""
+    empty, shard, need = own.get(191001 + difficulty, 0), own.get(STONE_SHARD_KEY, 0), STONE_SHARD_NEED[difficulty]
+    text = '现在有 空灵魂石 - %s %d 个、灵魂石碎片 %d 个，' % (STAGE_DIFFICULTIES[difficulty], empty, shard)
+    n = min(empty, shard // need)
+    if n:
+        return text + '够做 %d 个丰饶灵魂石。' % n
+    lack = (['空灵魂石 1 个'] if not empty else []) + (['碎片 %d 个' % (need - shard)] if shard < need else [])
+    return text + '做下一个还差%s。' % '、'.join(lack)
+
+
 def craft_material_keys(max_grade):
     """制作用的矿石、锭：物品键 14xxxx，千位是品级（0 普通、1 罕见、2 稀有）。"""
     keys = []
@@ -221,6 +268,11 @@ def runtime_config(cfg, trade_state=None):
     out['liteCraftMaxGrade'] = max(0, min(2, int(cfg.get('craftMaxGrade', 2))))
     if out['liteCraft']:
         out['synthesisIgnoreItemIds'] = out['synthesisIgnoreItemIds'] + craft_material_keys(out['liteCraftMaxGrade'])
+    # 专做 Lv.10~20 副武器：皮革、铜块留给它；做出来的至宝冰冻法球不管价格数据新不新，都不合成、不腐蚀
+    out['liteCraftOrb'] = bool(cfg.get('craftFrozenOrb', True))
+    if out['liteCraftOrb']:
+        out['synthesisIgnoreItemIds'] = sorted(set(out['synthesisIgnoreItemIds']) | set(FROZEN_ORB_KEYS))
+    out['liteCraftStone'] = max(0, min(3, int(cfg.get('craftAbundanceDifficulty', 3)))) if cfg.get('craftAbundance', True) else -1
     out['normalStageKey'] = ((int(cfg.get('normalDifficulty', 3)) + 1) * 1000 +
                              int(cfg.get('normalAct', 3)) * 100 + int(cfg.get('normalStage', 9)))
     # 交易船：一次检查放一件，按价格从高到低；不设价格上限
@@ -269,10 +321,8 @@ class History:
         self.lock = threading.Lock()
         self.path = find_data_file(HISTORY_NAME)
         self.rare_path = find_data_file(RARE_NAME)
-        try:
-            self.items = json.load(open(ITEMS_PATH, encoding='utf-8'))
-        except Exception:
-            self.items = {}
+        self.crafted_path = find_data_file(CRAFTED_NAME)
+        self.items = load_items()
         self.seen = None
 
     def _load_seen(self):
@@ -296,6 +346,62 @@ class History:
             f.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
         return True
 
+    def info(self, item_id):
+        """[名字, 类别, 品级]。开箱记录里偶尔有后面多拼了三位数的编号，去掉再查。"""
+        item_id = int(item_id or 0)
+        return (self.items.get(str(item_id)) or (self.items.get(str(item_id // 1000)) if item_id >= 1000000 else None)
+                or [str(item_id), '其他', ''])
+
+    def _named(self, p):
+        """以前不认识、只记了编号的掉落，补上名字、类别和品级。"""
+        if p.get('name') != str(p.get('itemId')):
+            return p
+        name, cat, grade = self.info(p['itemId'])
+        p = dict(p, name=name, category=cat)
+        if p.get('grade') in (None, '', '未知') and grade:
+            p['grade'] = grade
+        return p
+
+    def record_crafted(self, pid, made):
+        """制作成品单独记一个文件，不混进掉落记录。"""
+        at = int(time.time() * 1000)
+        try:
+            with self.lock, open(self.crafted_path, 'a', encoding='utf-8') as f:
+                for row in made:
+                    f.write(json.dumps({'at': at, 'time': local_iso(at), 'pid': pid, 'itemId': int(row['itemKey']),
+                                        'name': self.info(row['itemKey'])[0], 'count': int(row.get('count') or 1)},
+                                       ensure_ascii=False, separators=(',', ':')) + '\n')
+        except Exception as e:
+            self.log('写制作记录失败：%s' % e)
+
+    def item_counts(self):
+        """{物品键: [近24小时掉落, 全部掉落, 近24小时做出, 全部做出]}"""
+        day_ago = time.time() * 1000 - 24 * 3600 * 1000
+        out = {}
+
+        def add(item_id, n, at, col):
+            row = out.setdefault(int(item_id), [0, 0, 0, 0])
+            row[col + 1] += n
+            if at >= day_ago:
+                row[col] += n
+
+        with self.lock:
+            for path, col in ((self.path, 0), (self.crafted_path, 2)):
+                if not os.path.exists(path):
+                    continue
+                with open(path, encoding='utf-8') as f:
+                    for line in f:
+                        try:
+                            r = json.loads(line)
+                            if col:
+                                add(r['itemId'], int(r.get('count') or 1), r['at'], col)
+                            elif r.get('kind') == 'box-loot':
+                                for p in r.get('produced') or []:
+                                    add(p['itemId'], int(p.get('count') or 1), r.get('confirmedAt') or 0, col)
+                        except Exception:
+                            continue
+        return out
+
     def _produced(self, rows):
         out = []
         for r in rows or []:
@@ -303,7 +409,7 @@ class History:
             count = int(r.get('count') or 0)
             if item_id <= 0 or count <= 0:
                 continue
-            name, cat, fixed_grade = self.items.get(str(item_id), [str(item_id), '其他', ''])
+            name, cat, fixed_grade = self.info(item_id)
             out.append({'itemId': item_id, 'name': name, 'category': cat,
                         'grade': r.get('grade') or fixed_grade or '未知', 'count': count})
         return out
@@ -385,6 +491,7 @@ class History:
                                 boxes[w][name] = boxes[w].get(name, 0) + int(r.get('consumedCount') or 0)
                         elif r.get('kind') == 'box-loot':
                             for p in r.get('produced') or []:
+                                p = self._named(p)
                                 item_id = str(p.get('itemId') or '')
                                 n = int(p.get('count') or 1)
                                 if p.get('category') == '其他':
@@ -643,6 +750,8 @@ SYNTH_PAUSE_RESTART_SECONDS = 600
 # 服务器错误提示：没有确认按钮的（游戏已停住）等 60 秒，有按钮但点了还在的等 120 秒，然后重启游戏
 POPUP_FROZEN_RESTART_SECONDS = 60
 POPUP_ANY_RESTART_SECONDS = 120
+# 已经接不上服务器的提示（带“前往 Steam 公告”那种）：点确认也接不上，等这么久就重启
+POPUP_FATAL_RESTART_SECONDS = 15
 # 有宝箱却这么久一个都没开成，当作游戏卡住
 BOX_STALL_RESTART_SECONDS = 20 * 60
 # 游戏窗口连续这么久“未响应”，就直接结束它再重开（关窗口的消息它也收不到）
@@ -688,6 +797,7 @@ class Instance:
         self.synth_paused_since = 0
         self.attached_at = time.time()
         self.last_box_ok = 0
+        self.popup_errors = 0
 
     def _on_detached(self, reason, *_):
         self.detached = True
@@ -723,11 +833,14 @@ class Instance:
             return
         if kind == 'lite_craft_done':
             items = getattr(self.history, 'items', {}) or {}
+            if payload.get('made'):
+                self.history.record_crafted(self.pid, payload['made'])
             names = []
             for row in payload.get('made') or []:
                 name, _, grade = items.get(str(row.get('itemKey')), [str(row.get('itemKey')), '', ''])
                 grade = row.get('grade') or grade
-                names.append('%s（%s）' % (name, grade) if grade else name)
+                names.append(('%s（%s）' % (name, grade) if grade else name) +
+                             (' ×%d' % row['count'] if int(row.get('count') or 1) > 1 else ''))
             self.log('[%d] [自动制作] 做出：%s' % (self.pid, '、'.join(names) or '（扫描里没看到新物品）'))
             return
         if kind == 'auto_synthesis_log' and text and text.startswith('[自动交易船]'):
@@ -784,6 +897,7 @@ class Controller(threading.Thread):
         self.enabled = False
         self.js_source = open(JS_PATH, encoding='utf-8').read()
         self.status_snapshot = {}
+        self.item_view = {}
         self.failed_pids = {}
         self.restart_times = []
         self.restart_pending = None
@@ -843,6 +957,14 @@ class Controller(threading.Thread):
                     view[pid] = {'error': str(e)}
             self.trade_view = view
             self.trade_view_at = time.time()
+        elif kind == 'itemcounts':
+            view = {}
+            for pid, inst in self.instances.items():
+                try:
+                    view[pid] = {int(k): n for k, n in json.loads(inst.api.liteitemcounts()).items()}
+                except Exception as e:
+                    self.log('[%d] 读取物品数量失败：%s' % (pid, e))
+            self.item_view = view
         elif kind == 'refresh_prices':
             self.market.request(force=True)
         elif kind == 'quit':
@@ -906,17 +1028,24 @@ class Controller(threading.Thread):
         if not self.cfg.get('autoRecoverGame', True):
             return
         for pid, inst in list(self.instances.items()):
-            if not inst.started:
-                continue
             reason = None
+            # 没登录进去时也会弹（比如重开后网还没好），所以不等自动任务启动就检查
             try:
                 pop = json.loads(inst.api.liteserverpopup(True))
-            except Exception:
-                pop = {}
+            except Exception as e:
+                pop = {'error': str(e)}
+            # 偶尔一次读失败不算；连着读不到多半是游戏更新了，要说出来，不能悄悄失效
+            inst.popup_errors = inst.popup_errors + 1 if pop.get('error') and not inst.detached else 0
+            if inst.popup_errors == 6:
+                self.log('[%d] [自动周期] 读不到游戏的报错弹窗，弹窗卡住时不会自动重启：%s' % (pid, pop['error']))
             if pop.get('active'):
                 age = int(pop.get('ageMs') or 0) // 1000
-                if (not pop.get('visibleButton') and age >= POPUP_FROZEN_RESTART_SECONDS) or age >= POPUP_ANY_RESTART_SECONDS:
+                limit = (POPUP_FATAL_RESTART_SECONDS if pop.get('fatal') else
+                         POPUP_ANY_RESTART_SECONDS if pop.get('visibleButton') else POPUP_FROZEN_RESTART_SECONDS)
+                if age >= limit:
                     reason = '服务器错误提示 %d 秒没关掉（%s）' % (age, pop.get('text') or '读不到文字')
+            if not reason and not inst.started:
+                continue
             snap = self.status_snapshot.get(pid) or {}
             box = snap.get('box') or {}
             boxes = int(box.get('boxes') or 0)
@@ -1155,7 +1284,7 @@ class App(tk.Tk):
         self.ctl = Controller(self.logger, self.cfg, self.history, self.market, self.trade_state)
         self.ctl.start()
         self.logger('掉落记录：' + self.history.path)
-        if self.cfg.get('autoStart'):
+        if self.cfg.get('autoStart') or '--start' in sys.argv[1:]:   # --start：这一次打开就开始，不改设置
             self.on_start()
         for key, v in self.vars.items():
             if key in ('autoCorrosion', 'mainEnabled') or key.startswith(('rule_', 'cat_')):
@@ -1206,11 +1335,14 @@ class App(tk.Tk):
         nb.add(main, text='设置与状态')
         nb.add(stats, text='掉落统计')
         nb.add(trade, text='交易船')
+        stones = ttk.Frame(nb)
+        nb.add(stones, text='灵魂石')
         self.nb = nb
         nb.bind('<<NotebookTabChanged>>', self.on_tab)
         self.build_main(main, pad)
         self.build_stats(stats, pad)
         self.build_trade(trade, pad)
+        self.build_stones(stones, pad)
 
     def on_tab(self, _event=None):
         i = self.nb.index('current')
@@ -1218,6 +1350,8 @@ class App(tk.Tk):
             self.refresh_stats()
         elif i == 2:
             self.refresh_trade_view()
+        elif i == 3:
+            self.refresh_stones()
 
     def build_main(self, root, pad):
         syn = ttk.LabelFrame(root, text='自动合成（9 件同品级合 1 件）')
@@ -1280,6 +1414,8 @@ class App(tk.Tk):
         self.craft_grade_box = ttk.Combobox(craft, values=GRADES[:3], state='readonly', width=6)
         self.craft_grade_box.current(max(0, min(2, int(self.cfg.get('craftMaxGrade', 2)))))
         self.craft_grade_box.pack(side='left', padx=4)
+        self.check(cor, 'craftFrozenOrb', '有皮革和铜块就做 Lv.10~20 副武器（每次各 1 个、500 金币），碰至宝冰冻法球').grid(
+            row=7, column=0, columnspan=4, sticky='w', **pad)
 
         row = ttk.Frame(root)
         row.pack(fill='x')
@@ -1314,7 +1450,7 @@ class App(tk.Tk):
         self.spin(mp, 'normalAct', 1, 3, 3).grid(row=2, column=4, sticky='e')
         ttk.Label(mp, text='-').grid(row=2, column=5, sticky='w')
         self.spin(mp, 'normalStage', 1, 9, 3).grid(row=2, column=6, sticky='w', **pad)
-        ttk.Label(mp, text='两数之间保持当前去向，免得来回切；3-10 是 Boss 关不能选。', foreground='#666').grid(
+        ttk.Label(mp, text='两数之间保持当前去向，自己进了瘟疫就留在瘟疫；3-10 是 Boss 关不能选。', foreground='#666').grid(
             row=3, column=0, columnspan=7, sticky='w', **pad)
         ttk.Label(mp, text='瘟疫检查间隔（分钟）').grid(row=4, column=0, columnspan=2, sticky='e', **pad)
         self.spin(mp, 'autoPlagueCheckIntervalMinutes', 1, 1440, 4).grid(row=4, column=2, sticky='w', **pad)
@@ -1403,6 +1539,58 @@ class App(tk.Tk):
                                     (210, 60, 50, 120, 70, 70, 70, 120), 18)
         self.trade_tree.column('物品', anchor='w')
         self.trade_tree.pack(fill='both', expand=True, **pad)
+
+    def build_stones(self, root, pad):
+        f = ttk.LabelFrame(root, text='自动制作丰饶灵魂石（进资源圣所用）')
+        f.pack(fill='x', **pad)
+        self.check(f, 'craftAbundance', '材料够就做，难度').grid(row=0, column=0, sticky='w', **pad)
+        self.stone_box = ttk.Combobox(f, values=STAGE_DIFFICULTIES, state='readonly', width=6)
+        self.stone_box.current(max(0, min(3, int(self.cfg.get('craftAbundanceDifficulty', 3)))))
+        self.stone_box.grid(row=0, column=1, sticky='w', **pad)
+        ttk.Label(f, text='每个用空灵魂石 1 个、碎片 2～5 个，还要金币（折磨 5 个、20000 金币）。改完点“保存并应用设置”。').grid(
+            row=0, column=2, sticky='w', **pad)
+        self.stone_note = ttk.Label(f, text='')
+        self.stone_note.grid(row=1, column=0, columnspan=3, sticky='w', **pad)
+        bar = ttk.Frame(root)
+        bar.pack(fill='x', **pad)
+        ttk.Button(bar, text='刷新', command=self.refresh_stones).pack(side='left')
+        ttk.Label(bar, text='手上的数量（背包、仓库、材料箱合计，来自游戏最近一次扫描；打开这页或点刷新才读）').pack(side='left', padx=10)
+        self.stone_own_tree = self.tree(root, ('种类',) + tuple(STAGE_DIFFICULTIES) + ('合计',), (200, 90, 90, 90, 90, 90), 5)
+        self.stone_own_tree.pack(fill='x', **pad)
+        ttk.Label(root, text='灵魂石和新版新增物品的收支（掉落只算助手开的箱子，做出只算助手做的）').pack(anchor='w', **pad)
+        self.stone_flow_tree = self.tree(root, ('物品', '品级', '现有', '近24小时掉落', '全部掉落', '近24小时做出', '全部做出'),
+                                         (230, 70, 70, 110, 90, 110, 90), 12)
+        self.stone_flow_tree.pack(fill='both', expand=True, **pad)
+
+    def refresh_stones(self):
+        self.ctl.cmds.put(('itemcounts', None))
+        self.after(1200, self.render_stones)
+
+    def render_stones(self):
+        own = {}
+        for counts in self.ctl.item_view.values():
+            for key, n in counts.items():
+                own[key] = own.get(key, 0) + n
+        try:
+            flow = self.history.item_counts()
+        except Exception as e:
+            self.stone_note.configure(text='读取记录失败：%s' % e)
+            return
+        for t in (self.stone_own_tree, self.stone_flow_tree):
+            t.delete(*t.get_children())
+        for name, base in STONE_KINDS:
+            row = [own.get(base + i, 0) for i in range(4)]
+            if sum(row) or '不可交易' not in name:
+                self.stone_own_tree.insert('', 'end', values=[name] + row + [sum(row)])
+        self.stone_own_tree.configure(height=len(self.stone_own_tree.get_children()))
+        new = {int(k) for k in load_new_item_keys()}
+        for key in sorted(k for k in set(own) | set(flow) if 190000 <= k < 200000 or k in new):
+            name, _cat, grade = self.history.info(key)
+            self.stone_flow_tree.insert('', 'end', values=[name, grade, own.get(key, 0)] + flow.get(key, [0, 0, 0, 0]))
+        if self.ctl.item_view:
+            self.stone_note.configure(text=stone_material_text(own, max(0, self.stone_box.current())))
+        else:
+            self.stone_note.configure(text='没连上游戏，或者还没点“开始”，“现有”都显示 0。')
 
     def on_clear_locked(self):
         """在游戏里解锁了物品后用：清掉被游戏拒绝过的记录，下一轮会重新尝试。"""
@@ -1493,6 +1681,7 @@ class App(tk.Tk):
         cfg['categories'] = {key: bool(self.vars['cat_' + key].get()) for key, _ in SYNTH_CATEGORIES}
         cfg['maxGrades'] = {key: self.synth_grade_boxes[key].current() for key, _ in SYNTH_CATEGORIES}
         cfg['craftMaxGrade'] = max(0, self.craft_grade_box.current())
+        cfg['craftAbundanceDifficulty'] = max(0, self.stone_box.current())
         cfg['tradePriceBasis'] = PRICE_BASIS[max(0, self.basis_box.current())][0]
         for key in ('autoTradeShipMinPriceCny', 'tradeMinBuyCny'):
             cfg[key] = round(max(0.0, float(cfg.get(key) or 0)), 2)
@@ -1547,6 +1736,11 @@ class App(tk.Tk):
                 cond.append('灵魂石不上船')
             self.logger(('交易船条件：' if cfg.get('autoTradeShip') else '交易船关着，但符合这些条件的物品照样不合成、不腐蚀：') +
                         '，'.join(cond) + ('' if cfg.get('tradeProtectQualified', True) else '（没开保护，照常合成、腐蚀）'))
+        if cfg.get('craftFrozenOrb'):
+            self.logger('专做：有皮革和铜块就做 Lv.10~20 副武器，碰至宝冰冻法球；这两种材料只留给它，做出的至宝冰冻法球不合成、不腐蚀')
+        if cfg.get('craftAbundance'):
+            self.logger('制作：材料够就做 丰饶灵魂石 - %s（空灵魂石 1 个、碎片 %d 个，耗金币）' % (
+                STAGE_DIFFICULTIES[cfg['craftAbundanceDifficulty']], STONE_SHARD_NEED[cfg['craftAbundanceDifficulty']]))
         if cfg.get('autoCraft'):
             self.logger('制作：%s及以下的矿石、锭先做成装备再腐蚀（这些材料不合成、不进材料箱）' % GRADES[cfg['craftMaxGrade']])
 

@@ -9,6 +9,7 @@ market.json
 tbh_butler_config.json
 tbh_butler_prices.json
 tbh_butler_tradeship.json
+tbh_butler_crafted.jsonl
 auto_synthesis_*
 *.log
 *.log.old

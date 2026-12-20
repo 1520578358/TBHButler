@@ -15,7 +15,7 @@ try {
     & $py build_js.py $SourceExe
     if ($LASTEXITCODE) { throw '生成游戏内脚本失败（原版 exe 可能不是 v1.4.3）' }
     & $py -m PyInstaller --noconfirm --onefile --windowed --log-level WARN --name 'TBH小管家' --icon app.ico `
-        --add-data 'tbh_butler.js;.' --add-data 'items.json;.' --add-data 'market.json;.' --add-data 'app.ico;.' tbh_butler.py
+        --add-data 'tbh_butler.js;.' --add-data 'items.json;.' --add-data 'items_new.json;.' --add-data 'market.json;.' --add-data 'app.ico;.' tbh_butler.py
     if ($LASTEXITCODE) { throw '打包失败' }
     Write-Host '完成：dist\TBH小管家.exe'
 } finally { Pop-Location }

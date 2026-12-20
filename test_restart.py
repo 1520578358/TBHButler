@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """重启游戏前等云同步的测试。不碰真的游戏和 Steam。运行：python -m pytest test_restart.py"""
+import json
 import os
 
 import pytest
@@ -344,3 +345,59 @@ def test_hang_counts_toward_restart_limit(hang):
 
 def test_window_hung_reads_real_windows():
     assert steam_cloud.window_hung(os.getpid()) is False
+
+
+class PopupApi:
+    def __init__(self):
+        self.reply = {'active': False}
+
+    def liteserverpopup(self, press):
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return json.dumps(self.reply)
+
+
+@pytest.fixture
+def popup(hang):
+    hang.hung = False
+    hang.inst.api, hang.inst.popup_errors, hang.inst.last_box_ok, hang.inst.attached_at = PopupApi(), 0, 0, hang.now
+
+    def check(age, times=1, **state):
+        hang.inst.api.reply = dict({'active': True, 'ageMs': age * 1000, 'text': '测试'}, **state)
+        for _ in range(times):
+            hang.c.watchdog(hang.now)
+        return hang.c.restart_pending is not None
+    hang.check = check
+    return hang
+
+
+@pytest.mark.parametrize('started', [True, False])   # 没登录进去时弹出来也要处理
+@pytest.mark.parametrize('state,limit', [
+    ({'visibleButton': True, 'fatal': True}, 15),     # 接不上服务器，带“前往 Steam 公告”
+    ({'visibleButton': False, 'fatal': False}, 60),   # 正在重试
+    ({'visibleButton': True, 'fatal': False}, 120),   # 普通提示，点不掉
+])
+def test_stuck_popup_restarts_game(popup, state, limit, started):
+    popup.inst.started = started
+    assert not popup.check(limit - 1, **state)
+    assert popup.check(limit, **state)
+    assert popup.closed == [100] and popup.said('服务器错误提示') == 1
+
+
+def test_popup_respects_switch_and_restart_limit(popup):
+    popup.c.cfg['autoRecoverGame'] = False
+    assert not popup.check(999, fatal=True)
+    popup.c.cfg['autoRecoverGame'] = True
+    popup.c.restart_times = [popup.now] * tbh_butler.RESTART_MAX_IN_WINDOW
+    assert not popup.check(999, times=5, fatal=True)
+    assert popup.said('不再重启') == 1
+
+
+def test_unreadable_popup_is_reported_once_only_if_it_persists(popup):
+    popup.inst.api.reply = RuntimeError('字段变了')
+    for _ in range(5):
+        popup.c.watchdog(popup.now)
+    assert popup.said('读不到') == 0
+    for _ in range(50):
+        popup.c.watchdog(popup.now)
+    assert popup.said('读不到') == 1 and popup.c.restart_pending is None
