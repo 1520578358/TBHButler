@@ -1,0 +1,74 @@
+name: Build TBHButler
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download and extract TBHHelper v1.4.3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $zipUrl = "https://github.com/buguniaoOVO/TBHHelper/releases/download/v1.4.3/TBHHelper-v1.4.3.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "TBHHelper-v1.4.3.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "TBHHelper-v1.4.3"
+
+          Write-Host "下载: $zipUrl"
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+
+          if (Test-Path $extractDir) {
+            Remove-Item -Recurse -Force $extractDir
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $exe = Get-ChildItem -Path $extractDir -Recurse -File -Filter "TBH助手.exe" |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            Write-Host "未找到 TBH助手.exe，压缩包内容如下："
+            Get-ChildItem -Path $extractDir -Recurse | ForEach-Object {
+              Write-Host $_.FullName
+            }
+            throw "未找到 TBH助手.exe，请检查压缩包内容"
+          }
+
+          Write-Host "找到 SourceExe: $($exe.FullName)"
+          Add-Content -Path $env:GITHUB_ENV -Value "SOURCE_EXE=$($exe.FullName)"
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -SourceExe "$env:SOURCE_EXE"
+
+          if (-not (Test-Path "dist\TBH小管家.exe")) {
+            Write-Host "未找到 dist\TBH小管家.exe，dist 目录内容如下："
+            Get-ChildItem -Path dist -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host $_.FullName
+            }
+            throw "构建完成但未找到 dist\TBH小管家.exe"
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TBHButler-windows
+          path: dist/TBH小管家.exe
+          if-no-files-found: error
