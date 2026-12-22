@@ -1825,6 +1825,10 @@ liteProcessCraft = function () {
     g_liteCraft.queued = false;
     g_liteCraft.last = LITE_CUBE_HOLD_TEXT;
 };
+// [临时补丁] 跳过游戏版本校验，允许未知 GameAssembly 尺寸继续运行
+if (typeof requireCurrentGameBuild === 'function') {
+    requireCurrentGameBuild = function () {};
+}
 '''
 
 
